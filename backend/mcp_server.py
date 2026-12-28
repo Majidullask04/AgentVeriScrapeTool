@@ -1,7 +1,16 @@
 """Local Edge Firewall MCP Server for VeriScrape (stdio transport)."""
+import logging
 import os
 import re
+import sys
 from typing import Any
+
+# Keep stdout strictly reserved for MCP JSON-RPC frames.
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="[VeriScrape-MCP] %(levelname)s %(name)s: %(message)s",
+)
 
 import httpx
 
