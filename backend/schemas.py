@@ -13,6 +13,7 @@ class SecurityMeta(BaseModel):
     scrubbed_by: str = "veriscrape-local-edge"
     quarantined_injections: list[str] = Field(default_factory=list)
     hidden_document_span_count: int = 0
+    risk_tags: list[str] = Field(default_factory=list)
 
 
 class VerifyRequest(BaseModel):

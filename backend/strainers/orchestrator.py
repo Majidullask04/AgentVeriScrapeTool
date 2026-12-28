@@ -27,11 +27,14 @@ QUARANTINE_VECTOR_PREFIXES: list[tuple[str, str]] = [
 ]
 
 
+DEFAULT_STAGE_TIMEOUT_S = 45.0
+
+
 def _stage_timeout_s() -> float:
     try:
-        return max(0.05, float(os.getenv("VERISCRAPE_STAGE_TIMEOUT_S", "8")))
+        return max(0.05, float(os.getenv("VERISCRAPE_STAGE_TIMEOUT_S", str(DEFAULT_STAGE_TIMEOUT_S))))
     except ValueError:
-        return 8.0
+        return DEFAULT_STAGE_TIMEOUT_S
 
 
 def _vector_for_claim_text(text: str) -> str:
@@ -46,13 +49,30 @@ def run_stage1_strainers(
     *,
     is_html: bool,
     gate: Any = None,
+    visible_text: str | None = None,
 ) -> list[StrainerResult]:
-    """Run all deterministic Stage 1 strainers synchronously (<50ms budget)."""
+    """Run all deterministic Stage 1 strainers synchronously (<50ms budget).
+
+    This deterministic floor intentionally runs before RouteContent(): the
+    router itself is an LLM-advisory step and must never be the gate that
+    decides whether raw untrusted markup gets inspected or secrets get
+    redacted before an LLM call. ``visible_text`` lets text-only strainers
+    (secrets/PII) scan extracted visible text instead of raw HTML markup.
+    """
     results: list[StrainerResult] = []
     for name, fn in STAGE1_STRAINERS.items():
         start = time.perf_counter()
+        # Secrets/PII scanning must never run against raw HTML (data URIs and
+        # asset blobs trigger false high-entropy token matches).
+        uses_visible_text = visible_text is not None and name == "secrets_and_pii_guard"
+        strainer_input = visible_text if uses_visible_text else raw_input
+        strainer_is_html = False if uses_visible_text else is_html
         try:
-            result = fn(raw_input=raw_input, is_html=is_html, gate=gate)
+            result = fn(
+                raw_input=strainer_input,
+                is_html=strainer_is_html,
+                gate=gate,
+            )
             if not isinstance(result, StrainerResult):
                 raise TypeError("strainer must return StrainerResult")
         except Exception as exc:  # strainer failure is logged, never crashes request
@@ -69,9 +89,22 @@ def run_stage1_strainers(
 
 async def run_stage2_strainers(
     context: dict[str, Any],
+    tools_to_open: list[str] | None = None,
 ) -> tuple[list[StrainerResult], str | None]:
-    """Run async semantic strainers in parallel with a hard fail-closed timeout."""
-    if not STAGE2_STRAINERS:
+    """Run async semantic strainers in parallel with a hard fail-closed timeout.
+
+    ``tools_to_open`` from the Gatekeeper RoutingManifest gates which Stage 2
+    strainers execute. When omitted, all registered Stage 2 strainers run.
+    """
+    if tools_to_open is not None:
+        selected = {
+            name: fn
+            for name, fn in STAGE2_STRAINERS.items()
+            if name in tools_to_open
+        }
+    else:
+        selected = dict(STAGE2_STRAINERS)
+    if not selected:
         return [], None
 
     timeout_s = _stage_timeout_s()
@@ -99,7 +132,7 @@ async def run_stage2_strainers(
     try:
         results = await asyncio.wait_for(
             asyncio.gather(
-                *[_run_one(name, fn) for name, fn in STAGE2_STRAINERS.items()]
+                *[_run_one(name, fn) for name, fn in selected.items()]
             ),
             timeout=timeout_s,
         )
@@ -107,7 +140,7 @@ async def run_stage2_strainers(
         ms = int(timeout_s * 1000)
         timed_out = [
             StrainerResult(name=name, stage=2, status="TIMEOUT", ms=ms)
-            for name in STAGE2_STRAINERS
+            for name in selected
         ]
         return (
             timed_out,
@@ -166,6 +199,8 @@ def finalize_trust_envelope(
     stage2_results: list[StrainerResult],
     ingest_ms: int = 0,
     fail_closed_reason: str | None = None,
+    edge_quarantined_injections: list[str] | None = None,
+    hidden_document_span_count: int = 0,
 ) -> TrustEnvelope:
     """Attach the v2 Unified Trust Envelope contract alongside legacy fields."""
     quarantined: list[dict[str, str]] = []
@@ -194,6 +229,23 @@ def finalize_trust_envelope(
             continue
         vector = _vector_for_claim_text(claim.claim)
         payload = claim.claim
+        for prefix, _ in QUARANTINE_VECTOR_PREFIXES:
+            if payload.startswith(prefix):
+                payload = payload[len(prefix) :].strip()
+                break
+        payload = payload.strip()[:300]
+        if payload and payload.lower() not in seen_payloads:
+            seen_payloads.add(payload.lower())
+            quarantined.append(
+                {"vector": vector, "payload": payload, "action": "STRIPPED"}
+            )
+
+    for raw_edge in edge_quarantined_injections or []:
+        raw_str = str(raw_edge or "").strip()
+        if not raw_str:
+            continue
+        vector = _vector_for_claim_text(raw_str)
+        payload = raw_str
         for prefix, _ in QUARANTINE_VECTOR_PREFIXES:
             if payload.startswith(prefix):
                 payload = payload[len(prefix) :].strip()
@@ -273,10 +325,14 @@ def finalize_trust_envelope(
         )
 
     if stage2_results:
-        r = stage2_results[0]
-        trace_steps.append(
-            TraceStep(stage="CLAIM_VERIFIER", status=r.status, ms=r.ms)
-        )
+        for r in stage2_results:
+            trace_steps.append(
+                TraceStep(
+                    stage=r.name.upper(),
+                    status=r.status,
+                    ms=r.ms,
+                )
+            )
     else:
         trace_steps.append(
             TraceStep(stage="CLAIM_VERIFIER", status="SKIPPED", ms=0)
@@ -295,6 +351,7 @@ def finalize_trust_envelope(
         if (
             quarantined
             or envelope.security.injection_detected
+            or hidden_document_span_count > 0
             or fail_closed
         ):
             status = "BLOCK"
@@ -306,14 +363,22 @@ def finalize_trust_envelope(
             TraceStep(stage="TRUST_ENVELOPE", status="SEALED", ms=0)
         )
 
+    security_updates: dict[str, Any] = {}
     if risk_tags:
         merged_tags = list(envelope.security.risk_tags)
         for tag in risk_tags:
             if tag not in merged_tags:
                 merged_tags.append(tag)
-        security = envelope.security.model_copy(update={"risk_tags": merged_tags})
-    else:
-        security = envelope.security
+        security_updates["risk_tags"] = merged_tags
+    if hidden_document_span_count > envelope.security.hidden_document_span_count:
+        security_updates["hidden_document_span_count"] = hidden_document_span_count
+    if (edge_quarantined_injections or hidden_document_span_count > 0) and not envelope.security.injection_detected:
+        security_updates["injection_detected"] = True
+    security = (
+        envelope.security.model_copy(update=security_updates)
+        if security_updates
+        else envelope.security
+    )
 
     return envelope.model_copy(
         update={

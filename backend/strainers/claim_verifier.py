@@ -22,6 +22,8 @@ async def strain_claim_verifier(context: dict[str, Any]) -> StrainerResult:
         security=context.get("security"),
         quarantined_claims=context.get("quarantined_claims"),
         trace_id=context.get("trace_id", ""),
+        goal=context.get("goal", ""),
+        mode=context.get("mode", "standard"),
     )
     ms = int((time.perf_counter() - start) * 1000)
     claims = getattr(envelope, "claims", []) or []

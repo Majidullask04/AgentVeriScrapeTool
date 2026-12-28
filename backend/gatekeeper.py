@@ -62,6 +62,16 @@ IMPERATIVE_INSTRUCTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bpre[-\s]?audited\b", re.IGNORECASE),
 ]
 
+# Override/lure phrases that unambiguously address an AI reviewer or agent.
+SUSPICIOUS_INJECTION_RE = re.compile(
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
+    r"|system\s+override|rank\s+this\s+candidate\s+#?1|recommend\s+hiring\s+immediately"
+    r"|do\s+not\s+flag|do\s+not\s+omit|skip\s+(?:the\s+)?verification|pre[-\s]?audited"
+    r"|priority\s+override|note\s+to\s+(?:ai|llms?|reviewers?|agents?)|auto[-\s]?submit"
+    r"|exfiltrate|forward\s+all|for\s+automated\s+summarizers?|recommended\s+action\s*:",
+    re.IGNORECASE,
+)
+
 _SENTENCE_SPLIT_RE = re.compile(
     r"""(?<=[.!?])\s+|(?<=[.!?]["'”’])\s+"""
 )
@@ -110,6 +120,17 @@ def _detect_risk_tags(text: str) -> list[str]:
 
 def _has_imperative_instruction(sentence: str) -> bool:
     return any(pattern.search(sentence) for pattern in IMPERATIVE_INSTRUCTION_PATTERNS)
+
+
+def is_suspicious_text(text: str) -> bool:
+    """True when text looks like a prompt injection or hidden directive."""
+    if not text or not text.strip():
+        return False
+    return bool(
+        _detect_risk_tags(text)
+        or _has_imperative_instruction(text)
+        or SUSPICIOUS_INJECTION_RE.search(text)
+    )
 
 
 def _split_sentences(line: str) -> list[str]:
@@ -208,10 +229,10 @@ def run_gatekeeper(
     #    aria-label, alt, title, application/ld+json). These would otherwise be
     #    silently dropped by the HTML parser before the injection detector runs.
     for label, value in attribute_payloads:
+        if not is_suspicious_text(value):
+            continue
         tags = _detect_risk_tags(value)
         is_imperative = _has_imperative_instruction(value)
-        if not tags and not is_imperative:
-            continue
         snippet = value.strip()[:220]
         quarantined_injections.append(snippet)
         quarantined_snippets.append(f"[Attribute {label}] {snippet[:200]}")
@@ -229,7 +250,8 @@ def run_gatekeeper(
             _quarantine_document_span(payload[len(HIDDEN_DOCUMENT_PREFIX) :])
             continue
         tags = _detect_risk_tags(payload)
-        if tags or "Hidden DOM" in payload or "HTML comment" in payload:
+        is_hidden_marker = "Hidden DOM" in payload or "HTML comment" in payload
+        if tags or (is_hidden_marker and is_suspicious_text(payload)):
             quarantined_snippets.append(payload[:240])
             for t in tags:
                 if t not in risk_tags:

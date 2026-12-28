@@ -36,19 +36,20 @@ from schemas import (
     VerifyRequest,
 )
 from scraper import ScrapeError, fetch_and_clean, _extract_sync
+from tools.claim_verifier import calculate_trust_score
 from tracer import tracer
 from verifier import (
     GroundingUnavailableError,
     assemble_trust_envelope,
     run_verification_pipeline,
 )
+from strainers import STAGE2_STRAINERS, StrainerResult
 from strainers.orchestrator import (
     build_fail_closed_envelope,
     finalize_trust_envelope,
     run_stage1_strainers,
     run_stage2_strainers,
 )
-from strainers.secrets_pii_guard import scan_secrets_pii
 
 load_dotenv()
 
@@ -79,10 +80,51 @@ def _pdf_digest(pdf_base64: str | None) -> str:
     return hashlib.sha256(pdf_base64.strip().encode("utf-8")).hexdigest()
 
 
+def _ensure_quarantined_claims(
+    envelope: TrustEnvelope,
+    quarantined_claims: list[VerifiedClaim],
+    security: SecurityMetadata,
+) -> TrustEnvelope:
+    """Guarantee locally/edge-quarantined claims appear in the envelope.
+
+    Defense-in-depth for the trust-score penalty: even if a provider pipeline
+    omitted the passed quarantined_claims, they still influence the score.
+    """
+    claims = list(envelope.claims)
+    seen = {(c.claim.strip().lower(), c.status) for c in claims}
+    added = False
+    for q_claim in quarantined_claims:
+        key = (q_claim.claim.strip().lower(), q_claim.status)
+        if key not in seen:
+            claims.append(q_claim)
+            seen.add(key)
+            added = True
+    updates: dict = {"security": security}
+    if added:
+        updates["claims"] = claims
+        updates["overall_trust_score"] = calculate_trust_score(
+            sum(1 for c in claims if c.status == "VERIFIED"),
+            sum(1 for c in claims if c.status == "DISPUTED"),
+            sum(1 for c in claims if c.status == "UNVERIFIED"),
+            sum(1 for c in claims if c.status == "QUARANTINED"),
+        )
+    return envelope.model_copy(update=updates)
+
+
+def _security_meta_digest(payload: VerifyRequest) -> str:
+    if payload.security_meta is None:
+        return ""
+    return hashlib.sha256(
+        payload.security_meta.model_dump_json().encode("utf-8")
+    ).hexdigest()
+
+
 def _cache_key(payload: VerifyRequest) -> str:
     raw = (
         f"{payload.url or ''}|{payload.raw_text or ''}|{payload.max_claims}"
         f"|{_pdf_digest(payload.pdf_base64)}"
+        f"|{payload.goal or ''}|{payload.mode}"
+        f"|{_security_meta_digest(payload)}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -121,11 +163,11 @@ class CompareRequest(BaseModel):
 
 
 def _compare_cache_key(payload: CompareRequest) -> str:
-    # Mirrors the /api/verify cache key (max_claims=10) so an immediately
-    # preceding Verify run can be reused for Path B without re-grounding.
+    # Namespaced separately from /api/verify: compare Path B receives already
+    # scrubbed text and must never share/invalidate verify's cache entries.
     raw = (
-        f"{payload.url or ''}|{payload.raw_text or ''}|{COMPARE_MAX_CLAIMS}"
-        f"|{_pdf_digest(payload.pdf_base64)}"
+        f"compare|{payload.url or ''}|{payload.raw_text or ''}"
+        f"|{COMPARE_MAX_CLAIMS}|{_pdf_digest(payload.pdf_base64)}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -272,51 +314,115 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
         # Hidden document spans in scraped HTML are already carried inside
         # hidden_payloads with the [Hidden Document Text] prefix.
 
-    # Merge edge-reported security_meta when caller already scrubbed locally (e.g. mcp-agent)
+    # Merge edge-reported security_meta when caller already scrubbed locally
+    # (e.g. mcp-agent). Edge-quarantined injections must become QUARANTINED
+    # claims so deterministic trust-score penalties still apply.
     effective_security = gate.security
+    quarantined_claims = list(gate.quarantined_claims)
     if payload.security_meta is not None:
-        raw_chars = payload.security_meta.raw_chars or raw_chars
-        if payload.security_meta.injection_detected and not effective_security.injection_detected:
+        meta = payload.security_meta
+        raw_chars = meta.raw_chars or raw_chars
+        if meta.risk_tags:
+            merged_tags = list(effective_security.risk_tags)
+            for tag in meta.risk_tags:
+                if tag and tag not in merged_tags:
+                    merged_tags.append(tag)
+            effective_security.risk_tags = merged_tags
+        effective_security.hidden_document_span_count = max(
+            effective_security.hidden_document_span_count,
+            meta.hidden_document_span_count,
+        )
+        if (
+            meta.injection_detected
+            or meta.quarantined_injections
+            or meta.hidden_document_span_count > 0
+        ):
             effective_security.injection_detected = True
+            effective_security.scrubbed_by = (
+                meta.scrubbed_by or effective_security.scrubbed_by
+            )
             effective_security.quarantined_spans = max(
                 effective_security.quarantined_spans,
-                payload.security_meta.quarantined_spans,
+                meta.quarantined_spans,
+                len(meta.quarantined_injections),
+                meta.hidden_document_span_count,
             )
-            effective_security.scrubbed_by = payload.security_meta.scrubbed_by
-        if payload.security_meta.quarantined_injections:
+        if meta.quarantined_injections:
+            existing_injections = {
+                item.strip().lower()
+                for item in effective_security.quarantined_injections
+                if item and item.strip()
+            }
             merged_injections = list(effective_security.quarantined_injections)
-            for injection in payload.security_meta.quarantined_injections:
-                if injection not in merged_injections:
-                    merged_injections.append(injection)
+            existing_claim_texts = {
+                c.claim.strip().lower() for c in quarantined_claims
+            }
+            next_id = len(quarantined_claims) + 1
+            for injection in meta.quarantined_injections:
+                snippet = str(injection).strip()
+                if not snippet:
+                    continue
+                already_in_cloud = snippet.lower() in existing_injections
+                if not already_in_cloud:
+                    merged_injections.append(snippet)
+                    existing_injections.add(snippet.lower())
+                if (
+                    not already_in_cloud
+                    and snippet.lower() not in existing_claim_texts
+                ):
+                    quarantined_claims.append(
+                        VerifiedClaim(
+                            id=next_id,
+                            claim=snippet[:300],
+                            status="QUARANTINED",
+                            confidence=99,
+                            explanation=(
+                                "Adversarial payload quarantined by the local edge "
+                                "scrubber before cloud verification."
+                            ),
+                            sources=[],
+                        )
+                    )
+                    next_id += 1
+                    existing_claim_texts.add(snippet.lower())
             effective_security.quarantined_injections = merged_injections
+        if meta.hidden_document_span_count > 0 and not quarantined_claims:
+            next_id = len(quarantined_claims) + 1
+            for idx in range(meta.hidden_document_span_count):
+                quarantined_claims.append(
+                    VerifiedClaim(
+                        id=next_id,
+                        claim=(
+                            "[Hidden Document Text] Hidden document span "
+                            f"quarantined by local edge scrubber (#{idx + 1})"
+                        ),
+                        status="QUARANTINED",
+                        confidence=99,
+                        explanation=(
+                            "Hidden document span quarantined by the local edge "
+                            "scrubber before cloud verification."
+                        ),
+                        sources=[],
+                    )
+                )
+                next_id += 1
 
-    # Stage 1: Deterministic strainers (injection shield + secrets/PII guard)
+    # Stage 1: Deterministic floor (injection shield + secrets/PII guard).
+    # Runs before routing by design: the router is advisory and must never be
+    # the gate deciding whether raw markup is inspected or secrets redacted.
     ingest_ms = int((time.perf_counter() - start) * 1000)
     stage1_results = run_stage1_strainers(
         raw_for_shield,
         is_html=is_html_for_shield,
         gate=gate,
+        visible_text=cleaned_text,
     )
-    # Redact secrets/commands from the cleaned text that will reach Stage 2.
-    secret_scan = scan_secrets_pii(
-        raw_input=cleaned_text, is_html=False, gate=gate
+    secret_guard = next(
+        (r for r in stage1_results if r.name == "secrets_and_pii_guard"), None
     )
-    if secret_scan.sanitized_text is not None:
-        cleaned_text = secret_scan.sanitized_text
-    if secret_scan.dropped:
-        # Merge any findings discovered on the cleaned/extracted text.
-        stage1_results = [
-            r if r.name != "secrets_and_pii_guard" else
-            r.__class__(
-                **{
-                    **r.__dict__,
-                    "dropped": list({(d["category"], d["reason"]): d for d in (r.dropped + secret_scan.dropped)}.values()),
-                    "status": r.status if r.dropped else secret_scan.status,
-                    "risk_tags": list(dict.fromkeys(list(r.risk_tags) + list(secret_scan.risk_tags))),
-                }
-            )
-            for r in stage1_results
-        ]
+    if secret_guard is not None and secret_guard.sanitized_text is not None:
+        # Redact secrets/commands from the cleaned text that reaches Stage 2.
+        cleaned_text = secret_guard.sanitized_text
 
     # Stage 1.5: Gatekeeper Router — decides which specialist tools to open.
     # Deterministic floor already ran; the router is advisory and fail-closed.
@@ -346,21 +452,25 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
     # Stage 2 & 3: Parallel semantic strainers under a hard fail-closed timeout.
     stage2_results = []
     fail_closed_reason: str | None = None
-    if "claim_verifier" in routing_manifest.tools_to_open:
+    selected_stage2 = [
+        tool for tool in routing_manifest.tools_to_open if tool in STAGE2_STRAINERS
+    ]
+    if selected_stage2:
         stage2_context = {
             "pipeline_fn": run_verification_pipeline,
             "source_label": source_label,
             "cleaned_text": cleaned_text,
             "max_claims": payload.max_claims,
             "security": effective_security,
-            "quarantined_claims": gate.quarantined_claims,
+            "quarantined_claims": quarantined_claims,
             "trace_id": trace_id,
             "goal": goal,
             "mode": payload.mode,
         }
         try:
             stage2_results, fail_closed_reason = await run_stage2_strainers(
-                stage2_context
+                stage2_context,
+                tools_to_open=routing_manifest.tools_to_open,
             )
         except GroundingUnavailableError as exc:
             raise HTTPException(
@@ -384,6 +494,15 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
             claim_stage = next(
                 (r for r in stage2_results if r.name == "claim_verifier"), None
             )
+            if claim_stage is None:
+                claim_stage = next(
+                    (
+                        r
+                        for r in stage2_results
+                        if r.data and r.data.get("envelope") is not None
+                    ),
+                    None,
+                )
             envelope = (
                 claim_stage.data.get("envelope")
                 if claim_stage is not None and claim_stage.data
@@ -402,11 +521,27 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
                     latency_ms=int((time.perf_counter() - start) * 1000),
                 )
     else:
+        # Clean fast path (no specialist tools needed): pass the scrubbed safe
+        # text through instead of blanking clean_agent_context/sanitized_content.
         envelope = assemble_trust_envelope(
             source_label=source_label,
             claims=[],
             security=effective_security,
-            quarantined_claims=gate.quarantined_claims,
+            quarantined_claims=quarantined_claims,
+        )
+        if cleaned_text.strip():
+            envelope = envelope.model_copy(
+                update={
+                    "clean_agent_context": cleaned_text,
+                    "summary": (
+                        "No verifiable factual claims were detected; "
+                        "clean sanitized content passed through."
+                    ),
+                }
+            )
+    if not envelope.fail_closed:
+        envelope = _ensure_quarantined_claims(
+            envelope, quarantined_claims, effective_security
         )
     envelope = finalize_trust_envelope(
         envelope,
@@ -420,7 +555,10 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
     )
     envelope = envelope.model_copy(update={"gatekeeper": routing_payload})
 
-    cache[key] = envelope
+    # Never cache fail-closed envelopes: they are transient (e.g. timeout or
+    # upstream outage) and caching them would pin a false BLOCK for an hour.
+    if not envelope.fail_closed:
+        cache[key] = envelope
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     response.headers["X-Cache-Status"] = "MISS"
     response.headers["X-Latency-Ms"] = str(elapsed_ms)
@@ -544,7 +682,36 @@ async def compare_agents_endpoint(payload: CompareRequest):
             quarantined_claims=quarantined_claims,
             trace_id=trace_id,
         )
-        cache[cache_key] = envelope
+        if security is not None:
+            envelope = envelope.model_copy(update={"security": security})
+        # Finalize through the same trust-envelope sealing as /api/verify so
+        # raw (unfinalized) pipeline envelopes never enter any shared cache.
+        claims = list(getattr(envelope, "claims", []) or [])
+        if any(c.status == "DISPUTED" for c in claims):
+            claim_status = "DISPUTED_FOUND"
+        elif any(c.status == "VERIFIED" for c in claims):
+            claim_status = "VERIFIED"
+        else:
+            claim_status = "NO_CLAIMS"
+        envelope = finalize_trust_envelope(
+            envelope,
+            source_label=source_label,
+            goal="",
+            latency_ms=int(getattr(envelope, "latency_ms", 0) or 0),
+            stage1_results=[],
+            stage2_results=[
+                StrainerResult(
+                    name="claim_verifier",
+                    stage=2,
+                    status=claim_status,
+                    ms=int(getattr(envelope, "latency_ms", 0) or 0),
+                )
+            ],
+            ingest_ms=0,
+            fail_closed_reason=None,
+        )
+        if not envelope.fail_closed:
+            cache[cache_key] = envelope
         return envelope
 
     try:

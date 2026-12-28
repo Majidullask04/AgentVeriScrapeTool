@@ -29,7 +29,11 @@ ALL_TOOLS: list[str] = [
 
 DEFAULT_LAYA_MODEL = "laya-fast"
 DEFAULT_GATEKEEPER_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GATEKEEPER_TIMEOUT_MS = 3000
+DEFAULT_LAYA_TIMEOUT_S = 1.5
+DEFAULT_NVIDIA_TIMEOUT_S = 2.5
 TOOL_ORDER = ("injection_shield", "claim_verifier", "document_guard")
 
 _INJECTION_HINTS = re.compile(
@@ -252,10 +256,15 @@ def _build_prompt(
 async def _call_laya(prompt: str) -> str:
     api_key = os.getenv("LAYA_API_KEY", "").strip()
     base_url = os.getenv("LAYA_BASE_URL", "").strip().rstrip("/")
-    model = os.getenv("LAYA_MODEL", DEFAULT_LAYA_MODEL).strip()
-    if not api_key or not base_url:
+    model = (os.getenv("LAYA_MODEL") or DEFAULT_LAYA_MODEL).strip() or DEFAULT_LAYA_MODEL
+    if (
+        not api_key
+        or api_key == "your_laya_api_key_here"
+        or not base_url
+        or not base_url.startswith(("http://", "https://"))
+    ):
         raise RuntimeError("Laya endpoint not configured")
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(timeout=DEFAULT_LAYA_TIMEOUT_S) as client:
         resp = await client.post(
             f"{base_url}/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -278,7 +287,10 @@ async def _call_gemini(prompt: str) -> str:
     from google import genai
     from google.genai import types
 
-    model = (os.getenv("GATEKEEPER_MODEL") or DEFAULT_GATEKEEPER_MODEL).strip()
+    model = (
+        (os.getenv("GATEKEEPER_MODEL") or DEFAULT_GATEKEEPER_MODEL).strip()
+        or DEFAULT_GATEKEEPER_MODEL
+    )
     client = genai.Client(api_key=api_key)
     resp = await client.aio.models.generate_content(
         model=model,
@@ -308,11 +320,17 @@ async def _call_nvidia(prompt: str) -> str:
     api_key = os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key or api_key == "your_nvidia_api_key_here":
         raise RuntimeError("NVIDIA_API_KEY not configured")
-    model = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b").strip()
-    base_url = os.getenv(
-        "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"
-    ).strip().rstrip("/")
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    model = (
+        (os.getenv("NVIDIA_MODEL") or DEFAULT_NVIDIA_MODEL).strip()
+        or DEFAULT_NVIDIA_MODEL
+    )
+    base_url = (
+        (os.getenv("NVIDIA_BASE_URL") or DEFAULT_NVIDIA_BASE_URL)
+        .strip()
+        .rstrip("/")
+        or DEFAULT_NVIDIA_BASE_URL
+    )
+    async with httpx.AsyncClient(timeout=DEFAULT_NVIDIA_TIMEOUT_S) as client:
         resp = await client.post(
             f"{base_url}/chat/completions",
             headers={
@@ -334,18 +352,56 @@ async def _call_nvidia(prompt: str) -> str:
 
 
 async def _call_model(prompt: str) -> RoutingManifest:
-    errors: list[str] = []
-    for name, caller in (
+    """Race configured providers concurrently so one slow/5s call cannot
+    starve failover inside route_content's 3s wait_for budget."""
+    providers = (
         ("laya", _call_laya),
         ("gemini", _call_gemini),
         ("nvidia", _call_nvidia),
-    ):
-        try:
-            raw = await caller(prompt)
-            return _parse_manifest(raw)
-        except Exception as exc:
-            errors.append(f"{name}: {type(exc).__name__}: {str(exc)[:100]}")
-    raise RuntimeError(" | ".join(errors) or "no gatekeeper provider available")
+    )
+    tasks: dict[asyncio.Task[str], str] = {
+        asyncio.create_task(caller(prompt)): name for name, caller in providers
+    }
+    errors: list[str] = []
+    pending: set[asyncio.Task[str]] = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                name = tasks[task]
+                try:
+                    raw = task.result()
+                    manifest = _parse_manifest(raw)
+                except asyncio.CancelledError:
+                    errors.append(f"{name}: CancelledError")
+                    continue
+                except Exception as exc:
+                    errors.append(
+                        f"{name}: {type(exc).__name__}: {str(exc)[:100]}"
+                    )
+                    continue
+                for other in pending:
+                    other.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                return manifest
+        raise RuntimeError(
+            " | ".join(errors) or "no gatekeeper provider available"
+        )
+    except asyncio.CancelledError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        remaining = [task for task in tasks if not task.done()]
+        for task in remaining:
+            task.cancel()
+        if remaining:
+            await asyncio.gather(*remaining, return_exceptions=True)
 
 
 async def route_content(

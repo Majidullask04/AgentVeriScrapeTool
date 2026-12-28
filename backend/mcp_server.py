@@ -59,6 +59,7 @@ def _local_edge_scrub(
         "risk_tags": gate.security.risk_tags,
         "scrubbed_by": gate.security.scrubbed_by,
         "quarantined_injections": gate.security.quarantined_injections,
+        "hidden_document_span_count": gate.security.hidden_document_span_count,
     }
     return cleaned, security_report
 
@@ -90,6 +91,10 @@ async def _call_veriscrape_api(
             "scrubbed_chars": security_meta.get("scrubbed_chars", 0),
             "scrubbed_by": security_meta.get("scrubbed_by", "veriscrape-local-edge"),
             "quarantined_injections": security_meta.get("quarantined_injections", []),
+            "hidden_document_span_count": security_meta.get(
+                "hidden_document_span_count", 0
+            ),
+            "risk_tags": security_meta.get("risk_tags", []),
         }
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(f"{VERISCRAPE_API_URL}/api/verify", json=payload)

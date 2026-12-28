@@ -293,7 +293,10 @@ async def extract_claims(
             response_schema=ExtractedClaims,
         ),
     )
-    parsed = ExtractedClaims.model_validate_json(response.text)
+    response_text = getattr(response, "text", None)
+    if not response_text or not str(response_text).strip():
+        raise ValueError("Gemini claim extraction returned empty response text.")
+    parsed = ExtractedClaims.model_validate_json(response_text)
     claims = [c.strip() for c in parsed.claims if c.strip()][:max_claims]
     return _inject_internal_contradictions(claims, max_claims)
 
@@ -352,11 +355,12 @@ async def verify_single_claim(
     # Clean 2-step path: Call 1 (Search Grounding) -> Call 2 (Structured JSON)
     grounded_resp = await _grounding_generate(client, model, verify_prompt)
     grounded_sources = _extract_grounding_domains(grounded_resp)
+    grounded_text = getattr(grounded_resp, "text", None) or ""
     format_prompt = (
         "Convert the following fact-check analysis into the exact JSON schema.\n"
         "If status is UNVERIFIED, set sources to [] (never invent or use default domains).\n"
         f"CLAIM: {claim}\n"
-        f"ANALYSIS:\n{grounded_resp.text or ''}"
+        f"ANALYSIS:\n{grounded_text}"
     )
     try:
         json_resp = await client.aio.models.generate_content(
@@ -374,7 +378,10 @@ async def verify_single_claim(
                 _grounding_quota_message(model)
             ) from format_exc
         raise
-    verdict = SingleClaimVerdict.model_validate_json(json_resp.text)
+    verdict_text = getattr(json_resp, "text", None)
+    if not verdict_text or not str(verdict_text).strip():
+        raise ValueError("Gemini verdict formatting returned empty response text.")
+    verdict = SingleClaimVerdict.model_validate_json(verdict_text)
     # Only use real grounded URLs. If grounding returned no relevant URLs, or
     # the verdict is UNVERIFIED, emit sources: [] instead of a fallback list.
     sources = _resolve_claim_sources(
@@ -412,6 +419,7 @@ def assemble_trust_envelope(
     claims: list[VerifiedClaim],
     security: SecurityMetadata | None = None,
     quarantined_claims: list[VerifiedClaim] | None = None,
+    clean_text: str = "",
 ) -> TrustEnvelope:
     """Stage 4: Deterministic Python trust math + DISPUTED/QUARANTINED context firewall."""
     sec = security or SecurityMetadata()
@@ -436,13 +444,20 @@ def assemble_trust_envelope(
     )
 
     if not all_claims:
+        has_safe_text = bool(clean_text.strip()) and not sec.injection_detected
         return TrustEnvelope(
             url=source_label,
             overall_trust_score=overall_score,
-            summary="No verifiable factual claims were detected in the provided content.",
+            summary=(
+                "No verifiable factual claims were detected; "
+                "clean sanitized content passed through."
+                if has_safe_text
+                else "No verifiable factual claims were detected in the provided content."
+            ),
             security=sec,
             claims=[],
-            clean_agent_context="",
+            clean_agent_context=clean_text if has_safe_text else "",
+            sanitized_content=clean_text if has_safe_text else "",
         )
 
     summary_parts = [f"{len(verified)} of {len(all_claims)} claims verified"]
@@ -600,7 +615,7 @@ async def extract_claims_openrouter(
         )
         try:
             parsed = ExtractedClaims.model_validate_json(
-                _extract_json_block(msg.get("content", ""))
+                _extract_json_block(msg.get("content") or "")
             )
             claims = [c.strip() for c in parsed.claims if c.strip()][:max_claims]
             return _inject_internal_contradictions(claims, max_claims)
@@ -659,7 +674,7 @@ async def verify_single_claim_openrouter(
         )
         try:
             verdict = SingleClaimVerdict.model_validate_json(
-                _extract_json_block(msg.get("content", ""))
+                _extract_json_block(msg.get("content") or "")
             )
             sources = _resolve_claim_sources(
                 verdict.status, model_sources=verdict.sources
@@ -691,6 +706,29 @@ async def verify_single_claim_openrouter(
     raise last_exc or RuntimeError("Failed to parse OpenRouter claim verdict JSON.")
 
 
+def _unverified_claim(claim_id: int, claim_text: str, exc: Exception) -> VerifiedClaim:
+    """Return a deterministic UNVERIFIED claim when a single claim fails."""
+    logger.warning(
+        "Claim %s verification failed (%s); marking claim UNVERIFIED.",
+        claim_id,
+        type(exc).__name__,
+    )
+    return VerifiedClaim(
+        id=claim_id,
+        claim=claim_text,
+        status="UNVERIFIED",
+        confidence=0,
+        explanation=(
+            f"Verification unavailable ({type(exc).__name__}); "
+            "claim could not be checked and was left unverified."
+        ),
+        sources=[],
+    )
+
+
+CLAIM_VERIFY_CONCURRENCY = 5
+
+
 async def run_openrouter_pipeline(
     source_label: str,
     cleaned_text: str,
@@ -701,6 +739,8 @@ async def run_openrouter_pipeline(
     *,
     use_freemodel: bool = False,
     use_nvidia: bool = False,
+    goal: str = "",
+    mode: str = "standard",
 ) -> TrustEnvelope:
     """Run extraction + bounded verification using OpenRouter, FreeModel, or NVIDIA NIM."""
     if use_nvidia:
@@ -737,20 +777,50 @@ async def run_openrouter_pipeline(
         )
     if not raw_claims:
         return assemble_trust_envelope(
-            source_label, [], security=security, quarantined_claims=quarantined_claims
+            source_label,
+            [],
+            security=security,
+            quarantined_claims=quarantined_claims,
+            clean_text=cleaned_text,
         )
 
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(CLAIM_VERIFY_CONCURRENCY)
 
     async def _bounded_verify(idx: int, claim_text: str) -> VerifiedClaim:
         async with sem:
-            return await verify_single_claim_openrouter(
-                api_key, model, idx + 1, claim_text, trace_id=trace_id, chat_url=chat_url
-            )
+            try:
+                return await verify_single_claim_openrouter(
+                    api_key,
+                    model,
+                    idx + 1,
+                    claim_text,
+                    trace_id=trace_id,
+                    chat_url=chat_url,
+                )
+            except GroundingUnavailableError:
+                raise
+            except Exception as exc:
+                return _unverified_claim(idx + 1, claim_text, exc)
 
-    verified_claims = await asyncio.gather(
-        *[_bounded_verify(idx, claim_text) for idx, claim_text in enumerate(raw_claims)]
+    results = await asyncio.gather(
+        *[_bounded_verify(idx, claim_text) for idx, claim_text in enumerate(raw_claims)],
+        return_exceptions=True,
     )
+    verified_claims: list[VerifiedClaim] = []
+    quota_error: GroundingUnavailableError | None = None
+    for idx, result in enumerate(results):
+        if isinstance(result, GroundingUnavailableError):
+            quota_error = quota_error or result
+        elif isinstance(result, asyncio.CancelledError):
+            raise result
+        elif isinstance(result, BaseException):
+            verified_claims.append(
+                _unverified_claim(idx + 1, raw_claims[idx], result)
+            )
+        else:
+            verified_claims.append(result)
+    if quota_error is not None:
+        raise quota_error
     return assemble_trust_envelope(
         source_label,
         list(verified_claims),
@@ -766,6 +836,9 @@ async def run_verification_pipeline(
     security: SecurityMetadata | None = None,
     quarantined_claims: list[VerifiedClaim] | None = None,
     trace_id: str = "",
+    *,
+    goal: str = "",
+    mode: str = "standard",
 ) -> TrustEnvelope:
     """Orchestrates Stage 3A (extract), Stage 3B (bounded verify), and Stage 4 (assemble)."""
     provider = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
@@ -787,6 +860,8 @@ async def run_verification_pipeline(
             quarantined_claims=quarantined_claims,
             trace_id=trace_id,
             use_nvidia=True,
+            goal=goal,
+            mode=mode,
         )
 
     if provider == "freemodel" or (provider == "auto" and not has_gemini and has_freemodel):
@@ -798,6 +873,8 @@ async def run_verification_pipeline(
             quarantined_claims=quarantined_claims,
             trace_id=trace_id,
             use_freemodel=True,
+            goal=goal,
+            mode=mode,
         )
 
     if provider == "openrouter" or (provider == "auto" and not has_gemini and has_openrouter):
@@ -808,6 +885,8 @@ async def run_verification_pipeline(
             security=security,
             quarantined_claims=quarantined_claims,
             trace_id=trace_id,
+            goal=goal,
+            mode=mode,
         )
 
     client = _get_client()
@@ -830,17 +909,41 @@ async def run_verification_pipeline(
                 source_label, [], security=security, quarantined_claims=quarantined_claims
             )
 
-        sem = asyncio.Semaphore(2)
+        sem = asyncio.Semaphore(CLAIM_VERIFY_CONCURRENCY)
 
         async def _bounded_gemini_verify(idx: int, claim_text: str) -> VerifiedClaim:
             async with sem:
-                return await verify_single_claim(
-                    client, model, idx + 1, claim_text, trace_id=trace_id
-                )
+                try:
+                    return await verify_single_claim(
+                        client, model, idx + 1, claim_text, trace_id=trace_id
+                    )
+                except GroundingUnavailableError:
+                    raise
+                except Exception as exc:
+                    return _unverified_claim(idx + 1, claim_text, exc)
 
-        verified_claims = await asyncio.gather(
-            *[_bounded_gemini_verify(idx, claim_text) for idx, claim_text in enumerate(raw_claims)]
+        results = await asyncio.gather(
+            *[
+                _bounded_gemini_verify(idx, claim_text)
+                for idx, claim_text in enumerate(raw_claims)
+            ],
+            return_exceptions=True,
         )
+        verified_claims: list[VerifiedClaim] = []
+        quota_error: GroundingUnavailableError | None = None
+        for idx, result in enumerate(results):
+            if isinstance(result, GroundingUnavailableError):
+                quota_error = quota_error or result
+            elif isinstance(result, asyncio.CancelledError):
+                raise result
+            elif isinstance(result, BaseException):
+                verified_claims.append(
+                    _unverified_claim(idx + 1, raw_claims[idx], result)
+                )
+            else:
+                verified_claims.append(result)
+        if quota_error is not None:
+            raise quota_error
         return assemble_trust_envelope(
             source_label,
             list(verified_claims),
@@ -859,5 +962,7 @@ async def run_verification_pipeline(
                 security=security,
                 quarantined_claims=quarantined_claims,
                 trace_id=trace_id,
+                goal=goal,
+                mode=mode,
             )
         raise

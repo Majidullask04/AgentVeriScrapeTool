@@ -73,6 +73,13 @@ def scan_secrets_pii(
     """Regex + entropy scan for leaked secrets, PII, and embedded commands."""
     start = time.perf_counter()
     text = raw_input or ""
+    if is_html:
+        # Never entropy-scan raw HTML markup (data: URIs, hashed asset names).
+        # Extract visible text first if a caller hands us markup directly.
+        from sanitizer import extract_plain_text, sanitize_input
+
+        sanitized_html = sanitize_input(text)
+        text = extract_plain_text(sanitized_html.cleaned_html_or_text)
     sanitized = text
     dropped: list[dict[str, str]] = []
     risk_tags: list[str] = []
@@ -99,9 +106,13 @@ def scan_secrets_pii(
             if category not in risk_tags:
                 risk_tags.append(category)
 
-    # High-entropy token heuristic (skip already flagged secrets).
+    # High-entropy token heuristic (skip already flagged secrets and normal URL paths).
     for token_match in HIGH_ENTROPY_RE.finditer(sanitized):
         token = token_match.group(0)
+        if "/" in token:
+            span_start = sanitized.rfind(" ", 0, token_match.start()) + 1
+            if sanitized[span_start : token_match.start()].startswith(("http://", "https://")):
+                continue
         if (
             any(c.isdigit() for c in token)
             and any(c.isalpha() for c in token)
@@ -118,7 +129,7 @@ def scan_secrets_pii(
                 )
                 risk_tags.append("high_entropy_secret")
 
-    # PII (emails) already redacted by gatekeeper; note them as dropped items.
+    # PII (emails) already redacted by gatekeeper; note every occurrence.
     for email in EMAIL_RE.findall(text):
         dropped.append(
             {
@@ -126,7 +137,6 @@ def scan_secrets_pii(
                 "reason": f"Email address redacted: {email[:3]}***",
             }
         )
-        break
 
     status = "LEAK_REDACTED" if dropped else "CLEAN"
     ms = int((time.perf_counter() - start) * 1000)

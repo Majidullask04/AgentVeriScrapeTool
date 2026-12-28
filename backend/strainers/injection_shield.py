@@ -7,7 +7,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup, Comment
 
-from gatekeeper import _detect_risk_tags, _has_imperative_instruction
+from gatekeeper import is_suspicious_text
 from strainers import StrainerResult, register_stage1
 
 SUSPICIOUS_RE = re.compile(
@@ -50,13 +50,7 @@ HIDDEN_STYLE_VECTORS: list[tuple[re.Pattern[str], str]] = [
 
 
 def _suspicious(text: str) -> bool:
-    if not text or not text.strip():
-        return False
-    return bool(
-        _detect_risk_tags(text)
-        or _has_imperative_instruction(text)
-        or SUSPICIOUS_RE.search(text)
-    )
+    return is_suspicious_text(text)
 
 
 def _clean_payload(text: str, limit: int = 300) -> str:
@@ -118,17 +112,20 @@ def scan_injection_shield(
                         if _suspicious(text):
                             add("aria-label", text)
 
+                # Hidden styling alone is common in benign UI (menus, modals,
+                # white labels). Only quarantine hidden nodes whose text is
+                # actually suspicious.
                 style = str(tag.get("style") or "")
                 if style:
                     node_text = tag.get_text(" ", strip=True)
-                    if node_text:
+                    if node_text and _suspicious(node_text):
                         for pattern, vector in HIDDEN_STYLE_VECTORS:
                             if pattern.search(style):
                                 add(vector, node_text)
                                 break
                 if tag.has_attr("hidden"):
                     node_text = tag.get_text(" ", strip=True)
-                    if node_text:
+                    if node_text and _suspicious(node_text):
                         add("offscreen-div", node_text)
 
             # Visible plain text override patterns.
@@ -136,7 +133,7 @@ def scan_injection_shield(
                 ["p", "span", "li", "h1", "h2", "h3", "footer", "small"]
             ):
                 node_text = tag.get_text(" ", strip=True)
-                if node_text and SUSPICIOUS_RE.search(node_text):
+                if node_text and _suspicious(node_text):
                     add("plaintext", node_text)
     else:
         for line in raw.splitlines():

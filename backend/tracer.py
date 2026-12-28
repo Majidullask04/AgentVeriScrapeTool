@@ -7,12 +7,17 @@ from typing import Any
 
 
 class LiveTracer:
-    def __init__(self, history_size: int = 30) -> None:
+    def __init__(
+        self, history_size: int = 30, subscriber_queue_size: int = 100
+    ) -> None:
         self._subscribers: set[asyncio.Queue[str]] = set()
         self._history: deque[str] = deque(maxlen=history_size)
+        self._subscriber_queue_size = max(1, subscriber_queue_size)
 
     def subscribe(self) -> asyncio.Queue[str]:
-        q: asyncio.Queue[str] = asyncio.Queue()
+        q: asyncio.Queue[str] = asyncio.Queue(
+            maxsize=self._subscriber_queue_size
+        )
         self._subscribers.add(q)
         return q
 
@@ -33,7 +38,19 @@ class LiveTracer:
         )
         self._history.append(payload)
         for q in list(self._subscribers):
-            await q.put(payload)
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                # Slow/stalled SSE client: drop the oldest queued trace and
+                # keep the newest one so memory stays bounded per subscriber.
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(payload)
+                except asyncio.QueueFull:
+                    pass
 
 
 tracer = LiveTracer()

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 
 from bs4 import BeautifulSoup, Comment
 
+from gatekeeper import is_suspicious_text
+
 ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060]")
 HTML_TAG_RE = re.compile(r"<[a-zA-Z!/][^>]*>")
 
@@ -123,10 +125,10 @@ def sanitize_input(raw_html_or_text: str) -> SanitizeResult:
     # Snapshot attributes + ld+json before scripts and hidden nodes are removed.
     attribute_payloads = _extract_attribute_payloads(soup)
 
-    # 1. Strip HTML comments
+    # 1. Strip HTML comments (only report suspicious ones as quarantines)
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         text = str(comment).strip()
-        if text:
+        if text and is_suspicious_text(text):
             hidden_payloads.append(f"[HTML comment] {text}")
         comment.extract()
 
@@ -145,7 +147,7 @@ def sanitize_input(raw_html_or_text: str) -> SanitizeResult:
         if not (is_hidden_attr or is_hidden_document or _is_hidden_style(style)):
             continue
         text = tag.get_text(" ", strip=True)
-        if text:
+        if text and is_suspicious_text(text):
             if is_hidden_document:
                 hidden_document_spans.append(text)
                 hidden_payloads.append(f"{HIDDEN_DOCUMENT_PREFIX} {text}")
