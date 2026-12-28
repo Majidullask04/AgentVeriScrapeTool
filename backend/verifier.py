@@ -906,7 +906,11 @@ async def run_verification_pipeline(
             )
         if not raw_claims:
             return assemble_trust_envelope(
-                source_label, [], security=security, quarantined_claims=quarantined_claims
+                source_label,
+                [],
+                security=security,
+                quarantined_claims=quarantined_claims,
+                clean_text=cleaned_text,
             )
 
         sem = asyncio.Semaphore(CLAIM_VERIFY_CONCURRENCY)

@@ -529,7 +529,7 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
             security=effective_security,
             quarantined_claims=quarantined_claims,
         )
-        if cleaned_text.strip():
+        if cleaned_text.strip() and not effective_security.injection_detected:
             envelope = envelope.model_copy(
                 update={
                     "clean_agent_context": cleaned_text,

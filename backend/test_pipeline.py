@@ -2573,5 +2573,58 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verify_mock.await_count, 2)
 
 
+class TestScraperSSRFAndCoalescing(unittest.IsolatedAsyncioTestCase):
+    async def test_blocks_private_loopback_and_metadata_urls(self):
+        import scraper
+
+        blocked_urls = [
+            "http://127.0.0.1:8000/secret",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.10/config",
+            "file:///etc/passwd",
+        ]
+        for bad_url in blocked_urls:
+            with self.assertRaises(scraper.ScrapeError):
+                await scraper.fetch_and_clean(bad_url)
+
+    async def test_blocks_dns_resolving_to_private_ip(self):
+        import socket
+        import scraper
+
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", 443))]
+        with patch("scraper.socket.getaddrinfo", return_value=fake_addrinfo):
+            with self.assertRaises(scraper.ScrapeError):
+                await scraper.fetch_and_clean("https://rebind.example.com/article")
+
+    async def test_coalesces_concurrent_identical_url_scrapes(self):
+        import socket
+        import scraper
+
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        call_count = 0
+
+        async def fake_impl(url: str, max_chars: int = 7500):
+            nonlocal call_count
+            call_count += 1
+            await asyncio.sleep(0.05)
+            return scraper.ScrapeResult(cleaned_text="Public verified article content." * 5)
+
+        with (
+            patch("scraper.socket.getaddrinfo", return_value=fake_addrinfo),
+            patch("scraper._fetch_and_clean_impl", side_effect=fake_impl),
+        ):
+            r1, r2, r3 = await asyncio.gather(
+                scraper.fetch_and_clean("https://example.com/news"),
+                scraper.fetch_and_clean("https://example.com/news"),
+                scraper.fetch_and_clean("https://example.com/news"),
+            )
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(r1.cleaned_text, r2.cleaned_text)
+        self.assertEqual(r2.cleaned_text, r3.cleaned_text)
+
+
 if __name__ == "__main__":
     unittest.main()

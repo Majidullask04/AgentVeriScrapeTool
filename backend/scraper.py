@@ -1,7 +1,9 @@
 import asyncio
 from dataclasses import dataclass, field
-
+import ipaddress
 import re
+import socket
+from urllib.parse import urlparse
 
 import httpx
 import trafilatura
@@ -72,13 +74,84 @@ def _extract_sync(html: str) -> str:
     return cleaned
 
 
-async def fetch_and_clean(url: str, max_chars: int = 7500) -> ScrapeResult:
-    """Async fetch + DOM sanitizer + trafilatura boilerplate removal."""
+_inflight_scrapes: dict[tuple[str, int], asyncio.Task[ScrapeResult]] = {}
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """Return True if the IP is loopback, private, link-local, or otherwise non-public."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+async def validate_public_url(url: str) -> None:
+    """Reject non-HTTP(S) schemes, local hostnames, and private/metadata IPs (SSRF guard)."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ScrapeError(f"Unsupported URL scheme: {parsed.scheme or 'none'}.")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ScrapeError("URL is missing a valid hostname.")
+
+    if (
+        hostname in ("localhost", "localhost.localdomain")
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        raise ScrapeError(f"Blocked internal hostname: {hostname}.")
+
+    # Fast check if hostname is already an IP literal
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        if _is_blocked_ip(hostname):
+            raise ScrapeError(f"Blocked non-public IP address: {hostname}.")
+        return
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_info = await asyncio.to_thread(
+            socket.getaddrinfo, hostname, port, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as exc:
+        raise ScrapeError(f"Could not resolve target host: {hostname}.") from exc
+
+    if not addr_info:
+        raise ScrapeError(f"Could not resolve target host: {hostname}.")
+
+    for entry in addr_info:
+        ip_str = entry[4][0]
+        if _is_blocked_ip(ip_str):
+            raise ScrapeError(
+                f"Blocked non-public IP address resolved for host {hostname}."
+            )
+
+
+async def _validate_httpx_request(request: httpx.Request) -> None:
+    """Event hook to validate every outbound request and redirect hop against SSRF."""
+    await validate_public_url(str(request.url))
+
+
+async def _fetch_and_clean_impl(url: str, max_chars: int = 7500) -> ScrapeResult:
+    """Internal fetch + SSRF redirect validation + DOM sanitizer + trafilatura extraction."""
     try:
         async with httpx.AsyncClient(
             timeout=5.0,
             follow_redirects=True,
             headers=DEFAULT_HEADERS,
+            event_hooks={"request": [_validate_httpx_request]},
         ) as client:
             resp = await client.get(url)
             if resp.status_code in (401, 403, 429):
@@ -108,3 +181,15 @@ async def fetch_and_clean(url: str, max_chars: int = 7500) -> ScrapeResult:
         raw_html=html,
         attribute_payloads=sanitized.attribute_payloads,
     )
+
+
+async def fetch_and_clean(url: str, max_chars: int = 7500) -> ScrapeResult:
+    """Async fetch + SSRF guard + in-flight coalescing + DOM sanitizer + trafilatura."""
+    await validate_public_url(url)
+    key = (url, max_chars)
+    task = _inflight_scrapes.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_and_clean_impl(url, max_chars))
+        _inflight_scrapes[key] = task
+        task.add_done_callback(lambda t, k=key: _inflight_scrapes.pop(k, None) if _inflight_scrapes.get(k) is t else None)
+    return await asyncio.shield(task)
