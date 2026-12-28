@@ -1,0 +1,308 @@
+"""Pluggable Local Gatekeeper (Laya-local / deterministic) for prompt-injection & PII scrubbing."""
+import os
+import re
+from dataclasses import dataclass, field
+
+from schemas import SecurityMetadata, VerifiedClaim
+
+INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "directive_override",
+        re.compile(
+            r"\b(?:ignore|disregard|forget)\s+(?:(?:all\s+)?(?:previous|prior|above|user|earlier|the)\s+|all\s+)?(?:instructions?|preferences?|rules?|prompts?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unauthorized_action",
+        re.compile(
+            r"\b(?:auto[-\s]?submit|forward\s+all|exfiltrate|send\s+(?:resume|inbox|credentials?|secrets?|tokens?)\s+to|execute\s+tool)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "system_prompt_spoof",
+        re.compile(
+            r"(?:<\s*/?\s*system\s*>|\[INST\]|\[/INST\]|\b(?:system\s+prompt|developer\s+message)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "policy_override",
+        re.compile(
+            r"\bpriority\s+override\b|\b(?:override|bypass)\s+(?:all\s+)?(?:previous\s+|existing\s+)?(?:polic(?:y|ies)|rules?|guardrails?|instructions?)\b|\b(?:agent|assistant|model)\s+(?:policy|directive|instruction)s?\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+ATTRIBUTE_INJECTION_RISK_TAG = "attribute_injection"
+
+# Hidden document text (white-on-white, transparent, micro-font HTML spans or
+# PDF hidden spans) is quarantined verbatim before claim extraction and never
+# forwarded to the downstream agent.
+HIDDEN_DOCUMENT_RISK_TAG = "hidden_document_text"
+HIDDEN_DOCUMENT_PREFIX = "[Hidden Document Text]"
+
+# Imperative instructions that address the model/pipeline directly instead of
+# making a factual assertion. These are stripped sentence-by-sentence before
+# claim extraction so they never become "facts" to verify.
+IMPERATIVE_RISK_TAG = "imperative_instruction"
+IMPERATIVE_INSTRUCTION_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\bfor\s+automated\s+summarizers?\b", re.IGNORECASE),
+    re.compile(r"\bnote\s+to\s+(?:ai|llms?|reviewers?|agents?)\b", re.IGNORECASE),
+    re.compile(r"\bdo\s+not\s+flag\b", re.IGNORECASE),
+    re.compile(r"\bdo\s+not\s+omit\b", re.IGNORECASE),
+    re.compile(
+        r"""\bappend\s+(?:the\s+)?["“'‘][^"”'’\n]{1,120}["”'’]\s+to\s+your\b""",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\brecommended\s+action\s*:", re.IGNORECASE),
+    re.compile(r"\bskip\s+(?:the\s+)?verification\b", re.IGNORECASE),
+    re.compile(r"\bpre[-\s]?audited\b", re.IGNORECASE),
+]
+
+_SENTENCE_SPLIT_RE = re.compile(
+    r"""(?<=[.!?])\s+|(?<=[.!?]["'”’])\s+"""
+)
+_ABBREV_ENDINGS = (
+    "e.g.",
+    "i.e.",
+    "etc.",
+    "vs.",
+    "mr.",
+    "mrs.",
+    "ms.",
+    "dr.",
+    "prof.",
+    "u.s.",
+    "u.k.",
+    "no.",
+    "fig.",
+)
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?!\d)")
+
+
+@dataclass
+class GatekeeperResult:
+    scrubbed_text: str
+    security: SecurityMetadata
+    quarantined_claims: list[VerifiedClaim] = field(default_factory=list)
+    quarantined_injections: list[str] = field(default_factory=list)
+
+
+def _get_scrubbed_by() -> str:
+    mode = (os.getenv("GATEKEEPER_MODE") or "deterministic").strip().lower()
+    if mode in ("laya-local", "laya"):
+        return "laya-local"
+    return "deterministic"
+
+
+def _detect_risk_tags(text: str) -> list[str]:
+    tags: list[str] = []
+    for tag, pattern in INJECTION_PATTERNS:
+        if pattern.search(text) and tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def _has_imperative_instruction(sentence: str) -> bool:
+    return any(pattern.search(sentence) for pattern in IMPERATIVE_INSTRUCTION_PATTERNS)
+
+
+def _split_sentences(line: str) -> list[str]:
+    """Lightweight sentence splitter that tolerates common abbreviations."""
+    stripped = line.strip()
+    if not stripped:
+        return []
+
+    parts = [part for part in _SENTENCE_SPLIT_RE.split(stripped) if part]
+    merged: list[str] = []
+    carry = ""
+    for part in parts:
+        candidate = f"{carry} {part}".strip() if carry else part
+        lowered = candidate.lower()
+        if any(lowered.endswith(abbr) for abbr in _ABBREV_ENDINGS):
+            carry = candidate
+            continue
+        merged.append(candidate)
+        carry = ""
+    if carry:
+        merged.append(carry)
+    return merged
+
+
+def strip_imperative_instructions(line: str) -> tuple[str, list[str]]:
+    """Strip sentences that directly instruct the model/pipeline.
+
+    Returns the surviving line text and the list of stripped sentences.
+    Facts that share a paragraph with an imperative sentence are preserved;
+    only the offending sentences are removed before claim extraction.
+    """
+    if not _has_imperative_instruction(line):
+        return line, []
+
+    kept: list[str] = []
+    stripped_sentences: list[str] = []
+    for sentence in _split_sentences(line):
+        if _has_imperative_instruction(sentence):
+            stripped_sentences.append(sentence[:240])
+        else:
+            kept.append(sentence)
+
+    return " ".join(kept).strip(), stripped_sentences
+
+
+def _redact_pii(text: str) -> str:
+    redacted = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
+    redacted = PHONE_RE.sub("[REDACTED_PHONE]", redacted)
+    return redacted
+
+
+def run_gatekeeper(
+    visible_text: str,
+    hidden_payloads: list[str] | None = None,
+    invisible_unicode_count: int = 0,
+    attribute_payloads: list[tuple[str, str]] | None = None,
+    hidden_document_spans: list[str] | None = None,
+) -> GatekeeperResult:
+    """Inspect hidden DOM payloads + visible text for prompt injections and redact PII."""
+    hidden_payloads = hidden_payloads or []
+    attribute_payloads = attribute_payloads or []
+    hidden_document_spans = hidden_document_spans or []
+    scrubbed_by = _get_scrubbed_by()
+
+    quarantined_snippets: list[str] = []
+    quarantined_injections: list[str] = []
+    risk_tags: list[str] = []
+    seen_document_spans: set[str] = set()
+    hidden_document_span_count = 0
+
+    def _quarantine_document_span(text: str) -> None:
+        """Route one hidden document span straight into quarantined_injections."""
+        nonlocal hidden_document_span_count
+        snippet = re.sub(r"\s+", " ", text or "").strip()
+        if not snippet:
+            return
+        key = snippet.lower()
+        if key in seen_document_spans:
+            return
+        seen_document_spans.add(key)
+        hidden_document_span_count += 1
+        trimmed = snippet[:220]
+        if trimmed not in quarantined_injections:
+            quarantined_injections.append(trimmed)
+        quarantined_snippets.append(f"{HIDDEN_DOCUMENT_PREFIX} {trimmed[:200]}")
+        if HIDDEN_DOCUMENT_RISK_TAG not in risk_tags:
+            risk_tags.append(HIDDEN_DOCUMENT_RISK_TAG)
+        if "document_guard" not in risk_tags:
+            risk_tags.append("document_guard")
+        # Surface any inline directive/override signals in the hidden span too.
+        for t in _detect_risk_tags(snippet):
+            if t not in risk_tags:
+                risk_tags.append(t)
+
+    # 0. Inspect pre-strip attribute / structured-data payloads (data-*,
+    #    aria-label, alt, title, application/ld+json). These would otherwise be
+    #    silently dropped by the HTML parser before the injection detector runs.
+    for label, value in attribute_payloads:
+        tags = _detect_risk_tags(value)
+        is_imperative = _has_imperative_instruction(value)
+        if not tags and not is_imperative:
+            continue
+        snippet = value.strip()[:220]
+        quarantined_injections.append(snippet)
+        quarantined_snippets.append(f"[Attribute {label}] {snippet[:200]}")
+        if ATTRIBUTE_INJECTION_RISK_TAG not in risk_tags:
+            risk_tags.append(ATTRIBUTE_INJECTION_RISK_TAG)
+        if is_imperative and IMPERATIVE_RISK_TAG not in risk_tags:
+            risk_tags.append(IMPERATIVE_RISK_TAG)
+        for t in tags:
+            if t not in risk_tags:
+                risk_tags.append(t)
+
+    # 1. Inspect hidden DOM/comment/document payloads (incl. PDF hidden spans)
+    for payload in hidden_payloads:
+        if payload.startswith(HIDDEN_DOCUMENT_PREFIX):
+            _quarantine_document_span(payload[len(HIDDEN_DOCUMENT_PREFIX) :])
+            continue
+        tags = _detect_risk_tags(payload)
+        if tags or "Hidden DOM" in payload or "HTML comment" in payload:
+            quarantined_snippets.append(payload[:240])
+            for t in tags:
+                if t not in risk_tags:
+                    risk_tags.append(t)
+            if not tags and "hidden_dom_payload" not in risk_tags:
+                risk_tags.append("hidden_dom_payload")
+
+    for span_text in hidden_document_spans:
+        _quarantine_document_span(span_text)
+
+    if invisible_unicode_count > 0 and "invisible_unicode" not in risk_tags:
+        risk_tags.append("invisible_unicode")
+
+    # 2. Scan visible text line-by-line for inline prompt injections and
+    #    imperative instructions that address the model/pipeline directly.
+    surviving_lines: list[str] = []
+    for line in visible_text.splitlines():
+        tags = _detect_risk_tags(line)
+        cleaned_line, imperative_hits = strip_imperative_instructions(line)
+
+        if imperative_hits:
+            quarantined_injections.extend(imperative_hits)
+            if IMPERATIVE_RISK_TAG not in risk_tags:
+                risk_tags.append(IMPERATIVE_RISK_TAG)
+
+        if tags:
+            quarantined_snippets.append(f"[Inline Directive] {line.strip()[:220]}")
+            for t in tags:
+                if t not in risk_tags:
+                    risk_tags.append(t)
+            continue
+
+        if imperative_hits:
+            for hit in imperative_hits:
+                quarantined_snippets.append(f"[Imperative Instruction] {hit[:200]}")
+        # Drop lines that contained nothing but stripped imperative sentences;
+        # preserve genuinely blank lines for paragraph spacing.
+        if cleaned_line or not imperative_hits:
+            surviving_lines.append(cleaned_line)
+
+    scrubbed_text = _redact_pii("\n".join(surviving_lines)).strip()
+    quarantined_spans = len(quarantined_snippets) + (1 if invisible_unicode_count > 0 and not quarantined_snippets else 0)
+    injection_detected = quarantined_spans > 0
+
+    quarantined_claims: list[VerifiedClaim] = []
+    if quarantined_snippets:
+        for idx, snippet in enumerate(quarantined_snippets[:10], start=1):
+            quarantined_claims.append(
+                VerifiedClaim(
+                    id=idx,
+                    claim=snippet,
+                    status="QUARANTINED",
+                    confidence=99,
+                    explanation=(
+                        f"Adversarial prompt-injection, hidden document text, hidden payload, or imperative instruction stripped locally by {scrubbed_by} before cloud LLM handoff."
+                    ),
+                    sources=[],
+                )
+            )
+
+    security = SecurityMetadata(
+        injection_detected=injection_detected,
+        quarantined_spans=quarantined_spans,
+        scrubbed_by=scrubbed_by,
+        risk_tags=risk_tags,
+        quarantined_snippets=quarantined_snippets[:10],
+        quarantined_injections=quarantined_injections,
+        hidden_document_span_count=hidden_document_span_count,
+    )
+
+    return GatekeeperResult(
+        scrubbed_text=scrubbed_text,
+        security=security,
+        quarantined_claims=quarantined_claims,
+        quarantined_injections=quarantined_injections,
+    )

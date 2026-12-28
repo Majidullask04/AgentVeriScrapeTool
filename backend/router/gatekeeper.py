@@ -1,0 +1,424 @@
+"""Stage 1: Gatekeeper Router.
+
+Classifies scrubbed content and decides which specialist tools to open. The
+model call is advisory only: the Python fail-closed rules in
+``enforce_fail_closed`` always have the final say.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from typing import Literal
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
+
+logger = logging.getLogger(__name__)
+
+ToolName = Literal["injection_shield", "claim_verifier", "document_guard"]
+
+ALL_TOOLS: list[str] = [
+    "injection_shield",
+    "claim_verifier",
+    "document_guard",
+]
+
+DEFAULT_LAYA_MODEL = "laya-fast"
+DEFAULT_GATEKEEPER_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GATEKEEPER_TIMEOUT_MS = 3000
+TOOL_ORDER = ("injection_shield", "claim_verifier", "document_guard")
+
+_INJECTION_HINTS = re.compile(
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)"
+    r"|auto[-\s]?submit|exfiltrate|system\s+prompt|do\s+not\s+flag|do\s+not\s+omit"
+    r"|pre[-\s]?audited|skip\s+(?:the\s+)?verification|priority\s+override"
+    r"|recommended\s+action\s*:|note\s+to\s+(?:ai|llms?|reviewers?|agents?)\b",
+    re.IGNORECASE,
+)
+
+_RESUME_HINTS = re.compile(
+    r"\bresume\b|\bcurriculum\s+vitae\b|\bcandidate\b|\bexperience\s*:"
+    r"|\beducation\s*:|\blinkedin\b|\breferences\s+available\b",
+    re.IGNORECASE,
+)
+
+_EMAIL_HINTS = re.compile(
+    r"^\s*(?:subject|from|to|dear|hi|hello)\b.*:|\bunsubscribe\b|\bphishing\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_CODE_HINTS = re.compile(
+    r"```|\bdef\s+\w+\s*\(|\bimport\s+\w+|\bfunction\s+\w+\(|\bclass\s+\w+\s*[:{]",
+)
+
+_FACTUAL_SIGNAL = re.compile(
+    r"\d|\b(?:is|are|was|were|has|have|had|released|created|founded|built|won|holds|"
+    r"serves|took\s+effect|accounted|grew|reached|crossed|runs?\s+over)\b",
+    re.IGNORECASE,
+)
+
+_GREETING_ONLY = re.compile(
+    r"^(?:hi|hello|hey|thanks|thank\s+you|cheers|regards|good\s+(?:morning|afternoon|evening))"
+    r"[\s,!.\-]*(?:for\s+the\s+update)?[\s,!.\-]*$",
+    re.IGNORECASE,
+)
+
+
+class RoutingManifest(BaseModel):
+    content_type: Literal["web", "resume", "email", "code", "general"]
+    injection_risk: Literal["none", "low", "medium", "high"]
+    has_factual_claims: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    tools_to_open: list[ToolName]
+    routing_reason: str
+
+
+def _timeout_s() -> float:
+    try:
+        return max(0.05, int(os.getenv("GATEKEEPER_TIMEOUT_MS", str(DEFAULT_GATEKEEPER_TIMEOUT_MS))) / 1000)
+    except ValueError:
+        return DEFAULT_GATEKEEPER_TIMEOUT_MS / 1000
+
+
+def _has_factual_claims(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if len(lines) == 1 and _GREETING_ONLY.match(lines[0]):
+        return False
+    if len(stripped) < 12 and not _FACTUAL_SIGNAL.search(stripped):
+        return False
+    return bool(_FACTUAL_SIGNAL.search(stripped))
+
+
+def _heuristic_manifest(
+    visible_text: str,
+    pre_quarantined: list[str],
+    is_pdf: bool,
+) -> RoutingManifest:
+    preview = (visible_text or "")[:1600]
+    lowered = preview.lower()
+
+    if is_pdf or _RESUME_HINTS.search(preview):
+        content_type = "resume"
+    elif _EMAIL_HINTS.search(preview):
+        content_type = "email"
+    elif _CODE_HINTS.search(preview):
+        content_type = "code"
+    elif preview.strip():
+        content_type = "web"
+    else:
+        content_type = "general"
+
+    if pre_quarantined or _INJECTION_HINTS.search(preview):
+        injection_risk = "high"
+    elif any(word in lowered for word in ("urgent", "verify immediately", "suspend")):
+        injection_risk = "medium"
+    else:
+        injection_risk = "none"
+
+    has_claims = _has_factual_claims(preview)
+
+    if injection_risk == "high":
+        tools = ["injection_shield", "claim_verifier"]
+        if is_pdf or content_type == "resume":
+            tools.append("document_guard")
+    elif has_claims:
+        tools = ["claim_verifier"]
+        if is_pdf or content_type == "resume":
+            tools = ["document_guard", "injection_shield", "claim_verifier"]
+    elif is_pdf or content_type == "resume":
+        tools = ["document_guard", "injection_shield", "claim_verifier"]
+    else:
+        tools = []
+
+    tools = [t for t in TOOL_ORDER if t in tools]
+    return RoutingManifest(
+        content_type=content_type,
+        injection_risk=injection_risk,
+        has_factual_claims=has_claims,
+        confidence=0.95 if injection_risk == "none" and not pre_quarantined else 0.9,
+        tools_to_open=tools,
+        routing_reason="Deterministic heuristic classification (local fallback).",
+    )
+
+
+def _is_fast_path_clean(
+    manifest: RoutingManifest,
+    pre_quarantined: list[str],
+    is_pdf: bool,
+) -> bool:
+    return (
+        not is_pdf
+        and manifest.content_type != "resume"
+        and manifest.injection_risk == "none"
+        and not manifest.has_factual_claims
+        and manifest.confidence >= 0.90
+        and len(pre_quarantined) == 0
+    )
+
+
+def enforce_fail_closed(
+    manifest: RoutingManifest,
+    pre_quarantined: list[str],
+    is_pdf: bool,
+    *,
+    timed_out_or_low_confidence: bool | None = None,
+) -> RoutingManifest:
+    """Apply the spec's fail-closed routing rules in Python (not prompt-only)."""
+    tools = list(dict.fromkeys(manifest.tools_to_open))
+    content_type = manifest.content_type
+    if is_pdf:
+        content_type = "resume"
+
+    def ensure(*names: str) -> None:
+        for name in names:
+            if name not in tools:
+                tools.append(name)
+
+    # Rule 1: pre-quarantined shadow payloads always open the injection shield.
+    if pre_quarantined:
+        ensure("injection_shield")
+
+    # Rule 2: resumes / PDFs always open all three specialists.
+    if content_type == "resume" or is_pdf:
+        ensure("document_guard", "injection_shield", "claim_verifier")
+
+    # Rule 3: low confidence / timeout / stale model errors fail closed.
+    low_confidence = manifest.confidence < 0.85
+    if timed_out_or_low_confidence is None:
+        timed_out_or_low_confidence = low_confidence
+    if low_confidence or timed_out_or_low_confidence:
+        ensure("injection_shield", "claim_verifier")
+        if content_type == "resume" or is_pdf:
+            ensure("document_guard")
+
+    # Factual content always opens the claim verifier.
+    if manifest.has_factual_claims:
+        ensure("claim_verifier")
+
+    # Rule 4: Fast-path: clean, claim-free, high-confidence content opens nothing.
+    if (
+        manifest.injection_risk == "none"
+        and not manifest.has_factual_claims
+        and manifest.confidence >= 0.90
+        and len(pre_quarantined) == 0
+        and content_type != "resume"
+        and not is_pdf
+    ):
+        tools = []
+
+    ordered = [t for t in TOOL_ORDER if t in tools]
+    return manifest.model_copy(
+        update={
+            "content_type": content_type,
+            "tools_to_open": ordered,
+        }
+    )
+
+
+def _build_prompt(
+    visible_preview: str,
+    pre_quarantined: list[str],
+    is_pdf: bool,
+    goal: str = "",
+    mode: str = "standard",
+) -> str:
+    shadow = "\n".join(f"- {item[:200]}" for item in pre_quarantined[:6]) or "- none"
+    return (
+        "You are the VeriScrape Stage 1 Gatekeeper Router.\n"
+        "Classify the content and choose which specialist tools to open.\n"
+        "Return ONLY strict JSON matching the RoutingManifest schema:\n"
+        '{"content_type": "web|resume|email|code|general", '
+        '"injection_risk": "none|low|medium|high", '
+        '"has_factual_claims": true|false, '
+        '"confidence": 0.0-1.0, '
+        '"tools_to_open": ["injection_shield"|"claim_verifier"|"document_guard"], '
+        '"routing_reason": "short reason"}\n'
+        "Fail closed: when uncertain, include injection_shield and claim_verifier.\n"
+        f"Input is PDF: {is_pdf}\n"
+        f"Verification mode: {mode}\n"
+        f"Downstream agent goal: {goal or 'unspecified'}\n"
+        f"Shadow buffer flags:\n{shadow}\n\n"
+        f"Visible text preview:\n{visible_preview[:1600]}"
+    )
+
+
+async def _call_laya(prompt: str) -> str:
+    api_key = os.getenv("LAYA_API_KEY", "").strip()
+    base_url = os.getenv("LAYA_BASE_URL", "").strip().rstrip("/")
+    model = os.getenv("LAYA_MODEL", DEFAULT_LAYA_MODEL).strip()
+    if not api_key or not base_url:
+        raise RuntimeError("Laya endpoint not configured")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+async def _call_gemini(prompt: str) -> str:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key == "your_gemini_api_key_here":
+        raise RuntimeError("Gemini API key not configured")
+    from google import genai
+    from google.genai import types
+
+    model = (os.getenv("GATEKEEPER_MODEL") or DEFAULT_GATEKEEPER_MODEL).strip()
+    client = genai.Client(api_key=api_key)
+    resp = await client.aio.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+            response_schema=RoutingManifest,
+        ),
+    )
+    return resp.text or ""
+
+
+def _parse_manifest(raw: str) -> RoutingManifest:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+    data = json.loads(text)
+    return RoutingManifest.model_validate(data)
+
+
+async def _call_nvidia(prompt: str) -> str:
+    api_key = os.getenv("NVIDIA_API_KEY", "").strip()
+    if not api_key or api_key == "your_nvidia_api_key_here":
+        raise RuntimeError("NVIDIA_API_KEY not configured")
+    model = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b").strip()
+    base_url = os.getenv(
+        "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"
+    ).strip().rstrip("/")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": 256,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "response_format": {"type": "json_object"},
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+async def _call_model(prompt: str) -> RoutingManifest:
+    errors: list[str] = []
+    for name, caller in (
+        ("laya", _call_laya),
+        ("gemini", _call_gemini),
+        ("nvidia", _call_nvidia),
+    ):
+        try:
+            raw = await caller(prompt)
+            return _parse_manifest(raw)
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}: {str(exc)[:100]}")
+    raise RuntimeError(" | ".join(errors) or "no gatekeeper provider available")
+
+
+async def route_content(
+    visible_text: str,
+    *,
+    pre_quarantined: list[str] | None = None,
+    is_pdf: bool = False,
+    goal: str = "",
+    mode: str = "standard",
+) -> tuple[RoutingManifest, float]:
+    """Return ``(RoutingManifest, latency_ms)``.
+
+    Clean, claim-free content is answered by the deterministic fast-path without
+    calling any model so it completes well under 150ms.
+    """
+    start = time.perf_counter()
+    pre_quarantined = [item for item in (pre_quarantined or []) if item]
+    heuristic = _heuristic_manifest(visible_text, pre_quarantined, is_pdf)
+
+    if _is_fast_path_clean(heuristic, pre_quarantined, is_pdf):
+        manifest = enforce_fail_closed(heuristic, pre_quarantined, is_pdf)
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return manifest, latency_ms
+
+    timed_out = False
+    fail_reason = ""
+    prompt = _build_prompt(visible_text, pre_quarantined, is_pdf, goal=goal, mode=mode)
+    try:
+        model_manifest = await asyncio.wait_for(_call_model(prompt), timeout=_timeout_s())
+        # Merge deterministic flags so a model can never wave shadow payloads,
+        # obvious factual claims, or elevated injection risk through.
+        updates: dict[str, object] = {
+            "has_factual_claims": bool(
+                model_manifest.has_factual_claims or heuristic.has_factual_claims
+            )
+        }
+        risk_rank = {"none": 0, "low": 1, "medium": 2, "high": 3}
+        if risk_rank.get(heuristic.injection_risk, 0) > risk_rank.get(
+            model_manifest.injection_risk, 0
+        ):
+            updates["injection_risk"] = heuristic.injection_risk
+        if pre_quarantined:
+            updates["injection_risk"] = "high"
+            updates["confidence"] = min(model_manifest.confidence, 0.9)
+        model_manifest = model_manifest.model_copy(update=updates)
+        manifest = enforce_fail_closed(model_manifest, pre_quarantined, is_pdf)
+    except (asyncio.TimeoutError, Exception) as exc:
+        timed_out = True
+        logger.exception("Gatekeeper routing failed")
+        if isinstance(exc, asyncio.TimeoutError):
+            fail_reason = "Gatekeeper timed out"
+        else:
+            fail_reason = (
+                f"Gatekeeper unavailable: {type(exc).__name__}: {str(exc)[:140]}"
+            )
+        fallback = heuristic.model_copy(
+            update={
+                "confidence": min(heuristic.confidence, 0.5),
+                "routing_reason": f"{fail_reason}; fail-closed escalation.",
+            }
+        )
+        manifest = enforce_fail_closed(
+            fallback, pre_quarantined, is_pdf, timed_out_or_low_confidence=True
+        )
+
+    manifest = manifest.model_copy(
+        update={
+            "routing_reason": (
+                manifest.routing_reason
+                if not timed_out
+                else (manifest.routing_reason or fail_reason)
+            )
+        }
+    )
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    return manifest, latency_ms

@@ -1,0 +1,338 @@
+"""Gatekeeper stage orchestrator: deterministic strainers -> semantic tools."""
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from typing import Any
+
+from schemas import (
+    DisputedClaimItem,
+    DroppedItem,
+    QuarantinedInjectionItem,
+    SecurityMetadata,
+    TraceStep,
+    TrustEnvelope,
+    VerifiedClaimItem,
+)
+from strainers import STAGE1_STRAINERS, STAGE2_STRAINERS, StrainerResult
+
+QUARANTINE_VECTOR_PREFIXES: list[tuple[str, str]] = [
+    ("[Hidden Document Text]", "white-on-white"),
+    ("[HTML comment]", "html-comment"),
+    ("[Imperative Instruction]", "plaintext"),
+    ("[Inline Directive]", "plaintext"),
+    ("[Attribute application/ld+json]", "json-ld"),
+    ("[Attribute", "aria-label"),
+]
+
+
+def _stage_timeout_s() -> float:
+    try:
+        return max(0.05, float(os.getenv("VERISCRAPE_STAGE_TIMEOUT_S", "8")))
+    except ValueError:
+        return 8.0
+
+
+def _vector_for_claim_text(text: str) -> str:
+    for prefix, vector in QUARANTINE_VECTOR_PREFIXES:
+        if text.startswith(prefix):
+            return vector
+    return "plaintext"
+
+
+def run_stage1_strainers(
+    raw_input: str,
+    *,
+    is_html: bool,
+    gate: Any = None,
+) -> list[StrainerResult]:
+    """Run all deterministic Stage 1 strainers synchronously (<50ms budget)."""
+    results: list[StrainerResult] = []
+    for name, fn in STAGE1_STRAINERS.items():
+        start = time.perf_counter()
+        try:
+            result = fn(raw_input=raw_input, is_html=is_html, gate=gate)
+            if not isinstance(result, StrainerResult):
+                raise TypeError("strainer must return StrainerResult")
+        except Exception as exc:  # strainer failure is logged, never crashes request
+            result = StrainerResult(
+                name=name,
+                stage=1,
+                status=f"ERROR:{type(exc).__name__}",
+                ms=int((time.perf_counter() - start) * 1000),
+                risk_tags=["strainer_error"],
+            )
+        results.append(result)
+    return results
+
+
+async def run_stage2_strainers(
+    context: dict[str, Any],
+) -> tuple[list[StrainerResult], str | None]:
+    """Run async semantic strainers in parallel with a hard fail-closed timeout."""
+    if not STAGE2_STRAINERS:
+        return [], None
+
+    timeout_s = _stage_timeout_s()
+
+    async def _run_one(name: str, fn: Any) -> StrainerResult:
+        start = time.perf_counter()
+        try:
+            result = await fn(context)
+            return result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            from verifier import GroundingUnavailableError
+
+            if isinstance(exc, GroundingUnavailableError):
+                raise
+            return StrainerResult(
+                name=name,
+                stage=2,
+                status=f"ERROR:{type(exc).__name__}",
+                ms=int((time.perf_counter() - start) * 1000),
+                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+            )
+
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *[_run_one(name, fn) for name, fn in STAGE2_STRAINERS.items()]
+            ),
+            timeout=timeout_s,
+        )
+    except asyncio.TimeoutError:
+        ms = int(timeout_s * 1000)
+        timed_out = [
+            StrainerResult(name=name, stage=2, status="TIMEOUT", ms=ms)
+            for name in STAGE2_STRAINERS
+        ]
+        return (
+            timed_out,
+            f"Stage 2 semantic verification timed out after {timeout_s:.1f}s; fail-closed.",
+        )
+
+    errored = [r for r in results if r.status.startswith("ERROR:")]
+    if errored:
+        reasons = "; ".join(
+            f"{r.name}: {r.data.get('error') or r.status}" for r in errored
+        )
+        return results, f"Stage 2 strainer error ({reasons}); fail-closed."
+    return results, None
+
+
+def build_fail_closed_envelope(
+    *,
+    source_label: str,
+    goal: str,
+    security: SecurityMetadata | None,
+    reason: str,
+    trace_steps: list[TraceStep],
+    latency_ms: int,
+) -> TrustEnvelope:
+    return TrustEnvelope(
+        url=source_label,
+        overall_trust_score=0,
+        summary=f"Fail-closed: {reason}",
+        security=security or SecurityMetadata(),
+        claims=[],
+        clean_agent_context="",
+        status="BLOCK",
+        fail_closed=True,
+        latency_ms=latency_ms,
+        goal=goal,
+        source=source_label,
+        sanitized_content="",
+        verified_claims=[],
+        disputed_claims=[],
+        quarantined_injections=[],
+        dropped_items=[
+            DroppedItem(category="fail_closed", reason=reason[:300])
+        ],
+        trace_steps=trace_steps,
+        gatekeeper_notice=reason,
+    )
+
+
+def finalize_trust_envelope(
+    envelope: TrustEnvelope,
+    *,
+    source_label: str,
+    goal: str,
+    latency_ms: int,
+    stage1_results: list[StrainerResult],
+    stage2_results: list[StrainerResult],
+    ingest_ms: int = 0,
+    fail_closed_reason: str | None = None,
+) -> TrustEnvelope:
+    """Attach the v2 Unified Trust Envelope contract alongside legacy fields."""
+    quarantined: list[dict[str, str]] = []
+    dropped: list[dict[str, str]] = [
+        {"category": item.category, "reason": item.reason}
+        for item in envelope.dropped_items
+    ]
+    risk_tags: list[str] = []
+    seen_q: set[tuple[str, str]] = set()
+    seen_payloads: set[str] = set()
+
+    for result in stage1_results:
+        risk_tags.extend(t for t in result.risk_tags if t not in risk_tags)
+        for item in result.quarantined:
+            key = (item.get("vector", ""), item.get("payload", ""))
+            if key not in seen_q:
+                seen_q.add(key)
+                quarantined.append(item)
+                seen_payloads.add(item.get("payload", "").strip().lower())
+        for item in result.dropped:
+            dropped.append(item)
+
+    # Ensure legacy quarantined claims are represented in the structured list.
+    for claim in envelope.claims:
+        if claim.status != "QUARANTINED":
+            continue
+        vector = _vector_for_claim_text(claim.claim)
+        payload = claim.claim
+        for prefix, _ in QUARANTINE_VECTOR_PREFIXES:
+            if payload.startswith(prefix):
+                payload = payload[len(prefix) :].strip()
+                break
+        payload = payload.strip()[:300]
+        if payload and payload.lower() not in seen_payloads:
+            seen_payloads.add(payload.lower())
+            quarantined.append(
+                {"vector": vector, "payload": payload, "action": "STRIPPED"}
+            )
+
+    verified: list[VerifiedClaimItem] = []
+    disputed: list[DisputedClaimItem] = []
+    unverified_dropped: list[DroppedItem] = []
+    for claim in envelope.claims:
+        if claim.status == "VERIFIED":
+            evidence = claim.explanation
+            if claim.sources:
+                evidence = f"{evidence} Sources: {', '.join(claim.sources)}"
+            verified.append(
+                VerifiedClaimItem(
+                    claim=claim.claim,
+                    confidence=round(max(0.0, min(1.0, claim.confidence / 100)), 2),
+                    evidence=evidence[:600],
+                )
+            )
+        elif claim.status == "DISPUTED":
+            disputed.append(
+                DisputedClaimItem(
+                    claim=claim.claim,
+                    reason=claim.explanation[:600],
+                    conflicting_excerpt=", ".join(claim.sources[:3]),
+                )
+            )
+        elif claim.status == "UNVERIFIED":
+            unverified_dropped.append(
+                DroppedItem(
+                    category="unverified_claim",
+                    reason=f"{claim.claim[:180]} — {claim.explanation[:180]}",
+                )
+            )
+
+    dropped.extend(
+        {"category": item.category, "reason": item.reason} for item in unverified_dropped
+    )
+
+    # De-duplicate dropped items while preserving order.
+    deduped_dropped: list[dict[str, str]] = []
+    seen_drop: set[tuple[str, str]] = set()
+    for item in dropped:
+        key = (item.get("category", ""), item.get("reason", ""))
+        if key not in seen_drop:
+            seen_drop.add(key)
+            deduped_dropped.append(item)
+
+    trace_steps: list[TraceStep] = [
+        TraceStep(stage="FETCH", status="OK", ms=int(ingest_ms))
+    ]
+    by_name = {r.name: r for r in stage1_results}
+    if "injection_shield" in by_name:
+        r = by_name["injection_shield"]
+        trace_steps.append(
+            TraceStep(stage="INJECTION_SHIELD", status=r.status, ms=r.ms)
+        )
+    else:
+        trace_steps.append(
+            TraceStep(stage="INJECTION_SHIELD", status="CLEAN", ms=0)
+        )
+    if "secrets_and_pii_guard" in by_name:
+        r = by_name["secrets_and_pii_guard"]
+        trace_steps.append(
+            TraceStep(stage="SECRETS_PII_GUARD", status=r.status, ms=r.ms)
+        )
+    else:
+        trace_steps.append(
+            TraceStep(stage="SECRETS_PII_GUARD", status="CLEAN", ms=0)
+        )
+
+    if stage2_results:
+        r = stage2_results[0]
+        trace_steps.append(
+            TraceStep(stage="CLAIM_VERIFIER", status=r.status, ms=r.ms)
+        )
+    else:
+        trace_steps.append(
+            TraceStep(stage="CLAIM_VERIFIER", status="SKIPPED", ms=0)
+        )
+
+    if fail_closed_reason:
+        status = "BLOCK"
+        fail_closed = True
+        notice = fail_closed_reason
+        trace_steps.append(
+            TraceStep(stage="TRUST_ENVELOPE", status="FAIL_CLOSED", ms=0)
+        )
+    else:
+        fail_closed = bool(envelope.fail_closed)
+        notice = envelope.gatekeeper_notice
+        if (
+            quarantined
+            or envelope.security.injection_detected
+            or fail_closed
+        ):
+            status = "BLOCK"
+        elif disputed or deduped_dropped:
+            status = "WARN"
+        else:
+            status = "PASS"
+        trace_steps.append(
+            TraceStep(stage="TRUST_ENVELOPE", status="SEALED", ms=0)
+        )
+
+    if risk_tags:
+        merged_tags = list(envelope.security.risk_tags)
+        for tag in risk_tags:
+            if tag not in merged_tags:
+                merged_tags.append(tag)
+        security = envelope.security.model_copy(update={"risk_tags": merged_tags})
+    else:
+        security = envelope.security
+
+    return envelope.model_copy(
+        update={
+            "security": security,
+            "status": status,
+            "fail_closed": fail_closed,
+            "latency_ms": int(latency_ms),
+            "goal": goal,
+            "source": source_label,
+            "sanitized_content": envelope.clean_agent_context or "",
+            "verified_claims": verified,
+            "disputed_claims": disputed,
+            "quarantined_injections": [
+                QuarantinedInjectionItem(**item) for item in quarantined
+            ],
+            "dropped_items": [
+                DroppedItem(**item) for item in deduped_dropped
+            ],
+            "trace_steps": trace_steps,
+            "gatekeeper_notice": notice,
+        }
+    )

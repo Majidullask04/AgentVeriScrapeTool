@@ -1,0 +1,151 @@
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, HttpUrl, model_validator
+
+ClaimStatus = Literal["VERIFIED", "DISPUTED", "UNVERIFIED", "QUARANTINED"]
+
+
+class SecurityMeta(BaseModel):
+    injection_detected: bool = False
+    quarantined_spans: int = 0
+    pii_redacted_count: int = 0
+    raw_chars: int = 0
+    scrubbed_chars: int = 0
+    scrubbed_by: str = "veriscrape-local-edge"
+    quarantined_injections: list[str] = Field(default_factory=list)
+    hidden_document_span_count: int = 0
+
+
+class VerifyRequest(BaseModel):
+    url: Optional[HttpUrl] = Field(
+        default=None,
+        description="Target article or web page URL to scrape and verify.",
+    )
+    raw_text: Optional[str] = Field(
+        default=None,
+        description="Fallback raw text input if the target URL blocks scrapers.",
+    )
+    pdf_base64: Optional[str] = Field(
+        default=None,
+        description="Base64-encoded PDF document to inspect for hidden text before verification.",
+    )
+    pdf_filename: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Original filename for an uploaded PDF (display label only).",
+    )
+    max_claims: int = Field(
+        default=10,
+        ge=1,
+        le=12,
+        description="Maximum number of atomic factual claims to extract and verify.",
+    )
+    caller: str = Field(default="web-playground")
+    goal: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Downstream agent goal used by the Gatekeeper for scoped routing.",
+    )
+    mode: Literal["strict", "standard"] = Field(
+        default="standard",
+        description="Verification strictness mode.",
+    )
+    security_meta: Optional[SecurityMeta] = Field(default=None)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "VerifyRequest":
+        has_url = self.url is not None
+        has_text = bool(self.raw_text and self.raw_text.strip())
+        has_pdf = bool(self.pdf_base64 and self.pdf_base64.strip())
+        if not has_url and not has_text and not has_pdf:
+            raise ValueError("Provide either 'url', 'raw_text', or 'pdf_base64'.")
+        return self
+
+
+class ExtractedClaims(BaseModel):
+    claims: list[str] = Field(
+        default_factory=list,
+        description="List of atomic, independently verifiable factual claims.",
+    )
+
+
+class SingleClaimVerdict(BaseModel):
+    status: ClaimStatus
+    confidence: int = Field(ge=0, le=100)
+    explanation: str = Field(
+        description="Concise 1-sentence factual explanation based on live evidence."
+    )
+    sources: list[str] = Field(
+        default_factory=list,
+        description="Authoritative source domains or URLs supporting the verdict.",
+    )
+
+
+class VerifiedClaim(BaseModel):
+    id: int
+    claim: str
+    status: ClaimStatus
+    confidence: int = Field(ge=0, le=100)
+    explanation: str
+    sources: list[str] = Field(default_factory=list)
+
+
+class QuarantinedInjectionItem(BaseModel):
+    vector: str
+    payload: str
+    action: str = "STRIPPED"
+
+
+class VerifiedClaimItem(BaseModel):
+    claim: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence: str = ""
+
+
+class DisputedClaimItem(BaseModel):
+    claim: str
+    reason: str = ""
+    conflicting_excerpt: str = ""
+
+
+class DroppedItem(BaseModel):
+    category: str
+    reason: str = ""
+
+
+class TraceStep(BaseModel):
+    stage: str
+    status: str
+    ms: int = 0
+
+
+class SecurityMetadata(BaseModel):
+    injection_detected: bool = False
+    quarantined_spans: int = 0
+    scrubbed_by: str = "deterministic"
+    risk_tags: list[str] = Field(default_factory=list)
+    quarantined_snippets: list[str] = Field(default_factory=list)
+    quarantined_injections: list[str] = Field(default_factory=list)
+    hidden_document_span_count: int = 0
+
+
+class TrustEnvelope(BaseModel):
+    url: str
+    overall_trust_score: int = Field(ge=0, le=100)
+    summary: str
+    security: SecurityMetadata = Field(default_factory=SecurityMetadata)
+    claims: list[VerifiedClaim]
+    clean_agent_context: str
+    gatekeeper: Optional[dict] = None
+    # Unified Agent Trust Layer contract (v2)
+    status: Literal["PASS", "WARN", "BLOCK"] = "PASS"
+    fail_closed: bool = False
+    latency_ms: int = 0
+    goal: str = ""
+    source: str = ""
+    sanitized_content: str = ""
+    verified_claims: list[VerifiedClaimItem] = Field(default_factory=list)
+    disputed_claims: list[DisputedClaimItem] = Field(default_factory=list)
+    quarantined_injections: list[QuarantinedInjectionItem] = Field(default_factory=list)
+    dropped_items: list[DroppedItem] = Field(default_factory=list)
+    trace_steps: list[TraceStep] = Field(default_factory=list)
+    gatekeeper_notice: Optional[str] = None
