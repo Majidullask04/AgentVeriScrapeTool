@@ -2,6 +2,7 @@
 import os
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from schemas import SecurityMetadata, VerifiedClaim
 
@@ -327,4 +328,161 @@ def run_gatekeeper(
         security=security,
         quarantined_claims=quarantined_claims,
         quarantined_injections=quarantined_injections,
+    )
+
+
+@dataclass
+class LocalEdgePipelineResult:
+    """Shared Stage 0 -> Stage 1 deterministic result for all entry points."""
+
+    scrubbed_text: str
+    visible_text: str
+    gate: GatekeeperResult
+    security: SecurityMetadata
+    quarantined_claims: list[VerifiedClaim]
+    hidden_payloads: list[str]
+    invisible_unicode_count: int
+    attribute_payloads: list[tuple[str, str]]
+    hidden_document_spans: list[str]
+    shadow_buffer: list[str]
+    pre_quarantined: int
+    is_html: bool
+    raw_for_shield: str
+    stage1_results: list[Any] = field(default_factory=list)
+
+
+def run_edge_gate_and_stage1(
+    visible_text: str,
+    *,
+    raw_for_shield: str,
+    is_html: bool,
+    hidden_payloads: list[str] | None = None,
+    invisible_unicode_count: int = 0,
+    attribute_payloads: list[tuple[str, str]] | None = None,
+    hidden_document_spans: list[str] | None = None,
+    shadow_buffer: list[str] | None = None,
+    pre_quarantined: int = 0,
+) -> LocalEdgePipelineResult:
+    """Shared Stage 0 gatekeeper + Stage 1 deterministic floor builder.
+
+    Accepts either freshly parsed HTML/text (via ``run_local_edge_pipeline``)
+    or pre-inspected document/scrape output (PDF spans, fetched article text)
+    so every entry point merges the exact same security metadata and PII/secret
+    scrubbing semantics.
+    """
+    hidden_payloads = list(hidden_payloads or [])
+    attribute_payloads = list(attribute_payloads or [])
+    hidden_document_spans = list(hidden_document_spans or [])
+    shadow_buffer = list(shadow_buffer or [])
+    if not pre_quarantined:
+        pre_quarantined = len(shadow_buffer)
+    visible = visible_text or ""
+
+    gate = run_gatekeeper(
+        visible,
+        hidden_payloads=hidden_payloads,
+        invisible_unicode_count=invisible_unicode_count,
+        attribute_payloads=attribute_payloads,
+        hidden_document_spans=hidden_document_spans,
+    )
+    scrubbed_text = gate.scrubbed_text
+
+    # Stage 1 deterministic floor (injection shield + secrets/PII guard).
+    # Secrets/PII scanning runs on the gate-scrubbed text so that applying
+    # ``sanitized_text`` can never reintroduce injection lines stripped above.
+    try:
+        from strainers.orchestrator import run_stage1_strainers
+
+        stage1_results = run_stage1_strainers(
+            raw_for_shield,
+            is_html=is_html,
+            gate=gate,
+            visible_text=gate.scrubbed_text,
+        )
+    except Exception as exc:
+        from strainers import StrainerResult
+
+        stage1_results = [
+            StrainerResult(
+                name="stage1_orchestrator",
+                stage=1,
+                status=f"ERROR:{type(exc).__name__}",
+                ms=0,
+                risk_tags=["strainer_error"],
+            )
+        ]
+
+    merged_tags = list(gate.security.risk_tags)
+    secret_guard = next(
+        (r for r in stage1_results if r.name == "secrets_and_pii_guard"), None
+    )
+    if secret_guard is not None:
+        for tag in secret_guard.risk_tags:
+            if tag and tag not in merged_tags:
+                merged_tags.append(tag)
+        if secret_guard.sanitized_text is not None:
+            scrubbed_text = secret_guard.sanitized_text
+    for result in stage1_results:
+        if result.name == "secrets_and_pii_guard":
+            continue
+        for tag in result.risk_tags:
+            if tag and tag not in merged_tags:
+                merged_tags.append(tag)
+    security = gate.security.model_copy(update={"risk_tags": merged_tags})
+    return LocalEdgePipelineResult(
+        scrubbed_text=scrubbed_text,
+        visible_text=visible,
+        gate=gate,
+        security=security,
+        quarantined_claims=list(gate.quarantined_claims),
+        hidden_payloads=hidden_payloads,
+        invisible_unicode_count=invisible_unicode_count,
+        attribute_payloads=attribute_payloads,
+        hidden_document_spans=hidden_document_spans,
+        shadow_buffer=shadow_buffer,
+        pre_quarantined=pre_quarantined,
+        is_html=is_html,
+        raw_for_shield=raw_for_shield,
+        stage1_results=stage1_results,
+    )
+
+
+def run_local_edge_pipeline(raw_content: str) -> LocalEdgePipelineResult:
+    """Run the exact same Stage 0 sanitize/extract + Stage 1 deterministic
+    floor used by FastAPI ``/api/verify``, the Arena comparator, and the MCP
+    local edge firewall.
+
+    The helper is synchronous (call it via ``asyncio.to_thread`` from async
+    paths) and deliberately performs no network or LLM calls.
+    """
+    # Lazy imports avoid a module cycle (sanitizer imports gatekeeper helpers).
+    from sanitizer import extract_plain_text, sanitize_input
+
+    try:
+        from scraper import _extract_sync
+    except Exception:  # pragma: no cover - scraper always present in app
+        _extract_sync = None  # type: ignore[assignment]
+
+    raw = raw_content or ""
+    sanitized = sanitize_input(raw)
+    if sanitized.is_html:
+        if _extract_sync is not None:
+            visible = _extract_sync(sanitized.cleaned_html_or_text) or extract_plain_text(
+                sanitized.cleaned_html_or_text
+            )
+        else:
+            visible = extract_plain_text(sanitized.cleaned_html_or_text)
+    else:
+        visible = sanitized.cleaned_html_or_text
+
+    return run_edge_gate_and_stage1(
+        visible,
+        raw_for_shield=raw,
+        is_html=sanitized.is_html,
+        hidden_payloads=sanitized.hidden_payloads,
+        invisible_unicode_count=sanitized.invisible_unicode_count,
+        attribute_payloads=sanitized.attribute_payloads,
+        hidden_document_spans=sanitized.hidden_document_spans,
+        shadow_buffer=sanitized.shadow_buffer,
+        pre_quarantined=sanitized.pre_quarantined,
     )

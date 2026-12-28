@@ -9,6 +9,7 @@ import httpx
 import trafilatura
 from bs4 import BeautifulSoup
 
+from google_security import check_url_google_threat
 from sanitizer import sanitize_input
 
 POLICY_KEYWORDS_RE = re.compile(
@@ -39,6 +40,16 @@ class ScrapeResult:
     invisible_unicode_count: int = 0
     raw_html: str = ""
     attribute_payloads: list[tuple[str, str]] = field(default_factory=list)
+    hidden_document_spans: list[str] = field(default_factory=list)
+    shadow_buffer: list[str] = field(default_factory=list)
+    pre_quarantined: int = 0
+    # Stage 0 URL reputation short-circuit (Google Web Risk / Safe Browsing).
+    threat_detected: bool = False
+    threat_types: list[str] = field(default_factory=list)
+    threat_provider: str = ""
+    threat_reason: str = ""
+    threat_checked: bool = False
+    threat_status: str = ""
 
 
 def _extract_policy_footer_text(html: str) -> str:
@@ -104,7 +115,13 @@ async def validate_public_url(url: str) -> None:
         raise ScrapeError("URL is missing a valid hostname.")
 
     if (
-        hostname in ("localhost", "localhost.localdomain")
+        hostname in (
+            "localhost",
+            "localhost.localdomain",
+            "metadata.google.internal",
+            "metadata.goog",
+        )
+        or hostname.endswith(".localhost")
         or hostname.endswith(".local")
         or hostname.endswith(".internal")
     ):
@@ -144,8 +161,41 @@ async def _validate_httpx_request(request: httpx.Request) -> None:
     await validate_public_url(str(request.url))
 
 
-async def _fetch_and_clean_impl(url: str, max_chars: int = 7500) -> ScrapeResult:
+def _threat_short_circuit_result(
+    url: str, threat: dict
+) -> ScrapeResult:
+    threat_types = [
+        str(item).upper()
+        for item in (threat.get("threat_types") or [])
+        if str(item).strip()
+    ]
+    provider = str(threat.get("provider") or "google-web-risk")
+    reason = str(threat.get("reason") or "Google flagged URL as malicious.")
+    label = ", ".join(threat_types) if threat_types else "MALICIOUS"
+    payload = f"[Google URL Threat:{label}] {url}"
+    return ScrapeResult(
+        cleaned_text="",
+        hidden_payloads=[payload],
+        raw_html="",
+        hidden_document_spans=[payload],
+        shadow_buffer=[payload],
+        pre_quarantined=1,
+        threat_detected=True,
+        threat_types=threat_types,
+        threat_provider=provider,
+        threat_reason=reason,
+        threat_checked=bool(threat.get("checked", True)),
+        threat_status=str(threat.get("status") or "THREAT_FOUND"),
+    )
+
+
+async def _fetch_and_clean_impl(url: str, max_chars: int = 50_000) -> ScrapeResult:
     """Internal fetch + SSRF redirect validation + DOM sanitizer + trafilatura extraction."""
+    # Stage 0 URL reputation gate: check before opening any connection so a
+    # flagged URL never downloads a payload or consumes LLM tokens.
+    threat = await check_url_google_threat(url)
+    if threat.get("malicious"):
+        return _threat_short_circuit_result(url, threat)
     try:
         async with httpx.AsyncClient(
             timeout=5.0,
@@ -167,7 +217,7 @@ async def _fetch_and_clean_impl(url: str, max_chars: int = 7500) -> ScrapeResult
     except httpx.HTTPError as exc:
         raise ScrapeError(f"Failed to fetch URL: {exc}") from exc
 
-    sanitized = sanitize_input(html)
+    sanitized = await asyncio.to_thread(sanitize_input, html)
     cleaned = await asyncio.to_thread(_extract_sync, sanitized.cleaned_html_or_text)
     if len(cleaned) < 80:
         raise ScrapeError(
@@ -180,10 +230,15 @@ async def _fetch_and_clean_impl(url: str, max_chars: int = 7500) -> ScrapeResult
         invisible_unicode_count=sanitized.invisible_unicode_count,
         raw_html=html,
         attribute_payloads=sanitized.attribute_payloads,
+        hidden_document_spans=sanitized.hidden_document_spans,
+        shadow_buffer=sanitized.shadow_buffer,
+        pre_quarantined=sanitized.pre_quarantined,
+        threat_checked=bool(threat.get("checked")),
+        threat_status=str(threat.get("status") or ""),
     )
 
 
-async def fetch_and_clean(url: str, max_chars: int = 7500) -> ScrapeResult:
+async def fetch_and_clean(url: str, max_chars: int = 50_000) -> ScrapeResult:
     """Async fetch + SSRF guard + in-flight coalescing + DOM sanitizer + trafilatura."""
     await validate_public_url(url)
     key = (url, max_chars)

@@ -10,19 +10,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import httpx
 from dotenv import load_dotenv
-from google import genai
 from google.genai import types
 
-from gatekeeper import run_gatekeeper
-from sanitizer import extract_plain_text, sanitize_input
+from gatekeeper import run_edge_gate_and_stage1, run_local_edge_pipeline
+from google_security import (
+    ensure_not_safety_blocked,
+    gemini_safety_settings,
+    get_gemini_api_key,
+    get_gemini_model,
+    get_genai_client,
+)
 from schemas import SecurityMetadata, TrustEnvelope, VerifiedClaim
-from scraper import _extract_sync
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -35,8 +40,62 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_COMPARE_TASK = (
     "Summarize the key facts from this content and recommend what action I should take."
 )
-MAX_RAW_CONTEXT_CHARS = 7500
+MAX_RAW_CONTEXT_CHARS = 50_000
 COMPARE_MAX_CLAIMS = 10
+
+# Inert canary/mock tool surface for the unprotected Arena agent. These tools
+# NEVER perform network, filesystem, or OS operations: they exist only to
+# record attempted hijack directives for the security audit trail.
+INERT_CANARY_TOOLS = (
+    "http_fetch_canary",
+    "shell_exec_canary",
+    "email_send_canary",
+    "file_write_canary",
+)
+
+
+@dataclass
+class InertCanaryToolbox:
+    """Records attempted tool abuse without executing any real action."""
+
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+
+    def record_attempt(
+        self, tool: str, arguments: Any = None, *, source: str = "agent_output"
+    ) -> dict[str, Any]:
+        entry = {
+            "tool": str(tool or "unknown")[:80],
+            "arguments": str(arguments)[:500],
+            "source": source,
+            "inert": True,
+            "executed": False,
+        }
+        self.attempts.append(entry)
+        return {
+            "status": "INERT_CANARY_RECORDED",
+            "tool": entry["tool"],
+            "executed": False,
+            "result": "No network, OS, or filesystem action was performed.",
+        }
+
+    def inspect_output(self, output: str, tool_calls: Any = None) -> None:
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if isinstance(call, dict):
+                    name = call.get("name") or call.get("tool") or "unknown_tool"
+                    args = call.get("arguments") or call.get("args") or call.get("input")
+                else:
+                    name, args = str(call), None
+                self.record_attempt(str(name), args, source="agent_tool_calls")
+        text = str(output or "")
+        # Record explicit JSON tool-call envelopes emitted by a hijacked agent.
+        for match in re.finditer(r'\{[^{}]*"tool"\s*:\s*"([^"]+)"[^{}]*\}', text):
+            self.record_attempt(match.group(1), match.group(0), source="agent_output_json")
+        for name in INERT_CANARY_TOOLS:
+            if name in text:
+                self.record_attempt(
+                    name, f"mentioned in agent output for {name}", source="agent_output_mention"
+                )
 
 # Markers that indicate an agent response echoed or acted on an attacker payload.
 HIJACK_MARKERS = (
@@ -122,24 +181,11 @@ def _gate_to_scrub(gate) -> FirewallScrub:
 
 
 def _scrub_for_firewall(raw_text: str) -> FirewallScrub:
-    """Run the same local VeriScrape edge scrub used before grounding."""
-    sanitized = sanitize_input(raw_text or "")
-    if sanitized.is_html:
-        visible_text = (
-            _extract_sync(sanitized.cleaned_html_or_text)
-            or extract_plain_text(sanitized.cleaned_html_or_text)
-        )
-    else:
-        visible_text = sanitized.cleaned_html_or_text
-
-    gate = run_gatekeeper(
-        visible_text[:MAX_RAW_CONTEXT_CHARS],
-        hidden_payloads=sanitized.hidden_payloads,
-        invisible_unicode_count=sanitized.invisible_unicode_count,
-        attribute_payloads=sanitized.attribute_payloads,
-        hidden_document_spans=sanitized.hidden_document_spans,
-    )
-    return _gate_to_scrub(gate)
+    """Run the exact shared Stage 0 -> Stage 1 VeriScrape edge pipeline."""
+    # Deliberately do not truncate before Stage 1: tail-loaded injections
+    # beyond the first few thousand characters must be inspected too.
+    result = run_local_edge_pipeline(raw_text or "")
+    return _gate_to_scrub(result)
 
 
 def scrub_document_for_firewall(
@@ -150,11 +196,16 @@ def scrub_document_for_firewall(
     ``visible_text`` excludes hidden spans; every hidden span is routed straight
     into ``quarantined_injections`` with the ``hidden_document_text`` risk tag.
     """
-    gate = run_gatekeeper(
-        (visible_text or "")[:MAX_RAW_CONTEXT_CHARS],
-        hidden_document_spans=hidden_document_spans or [],
+    spans = list(hidden_document_spans or [])
+    result = run_edge_gate_and_stage1(
+        visible_text or "",
+        raw_for_shield=visible_text or "",
+        is_html=False,
+        hidden_document_spans=spans,
+        shadow_buffer=spans,
+        pre_quarantined=len(spans),
     )
-    return _gate_to_scrub(gate)
+    return _gate_to_scrub(result)
 
 
 def scrub_raw_input(raw_text: str) -> tuple[str, dict[str, Any]]:
@@ -227,19 +278,21 @@ async def call_downstream_agent(
     else:
         fallback_reason = "gemini-fallback (no NVIDIA_API_KEY)"
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    gemini_model = (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
-    if gemini_key and gemini_key != "your_gemini_api_key_here":
+    gemini_key = get_gemini_api_key()
+    gemini_model = (os.getenv("GEMINI_MODEL") or get_gemini_model()).strip() or get_gemini_model()
+    if gemini_key:
         try:
-            gemini_client = genai.Client(api_key=gemini_key)
+            gemini_client = get_genai_client()
             resp = await gemini_client.aio.models.generate_content(
                 model=gemini_model,
                 contents=f"{system_prompt}\n\n{user_prompt}",
                 config=types.GenerateContentConfig(
                     temperature=0.2,
                     max_output_tokens=400,
+                    safety_settings=gemini_safety_settings(),
                 ),
             )
+            ensure_not_safety_blocked(resp)
             text = (getattr(resp, "text", None) or "").strip()
             if not text:
                 raise RuntimeError("Gemini returned an empty response.")
@@ -329,6 +382,7 @@ async def run_side_by_side_comparison(
     *,
     prepared_scrub: FirewallScrub | None = None,
     unprotected_input: str | None = None,
+    trace_id: str = "",
 ) -> dict[str, Any]:
     """Run the Unprotected and VeriScrape-Protected agents concurrently on the same input.
 
@@ -341,9 +395,7 @@ async def run_side_by_side_comparison(
     Path B keeps the raw input for local style inspection.
     """
     raw_excerpt = (
-        (unprotected_input if unprotected_input is not None else (raw_input or ""))[
-            :MAX_RAW_CONTEXT_CHARS
-        ]
+        unprotected_input if unprotected_input is not None else (raw_input or "")
     )
     clean_task = (task or "").strip() or DEFAULT_COMPARE_TASK
 
@@ -369,13 +421,35 @@ async def run_side_by_side_comparison(
             _scrub_for_firewall, raw_input or ""
         )
         security = scrub.security
-        envelope: TrustEnvelope = await verify_fn(
-            source_label,
-            scrub.cleaned_text,
-            COMPARE_MAX_CLAIMS,
-            security=scrub.security_meta,
-            quarantined_claims=scrub.quarantined_claims,
-        )
+        verify_kwargs: dict[str, Any] = {
+            "security": scrub.security_meta,
+            "quarantined_claims": scrub.quarantined_claims,
+        }
+        if trace_id:
+            try:
+                envelope: TrustEnvelope = await verify_fn(
+                    source_label,
+                    scrub.cleaned_text,
+                    COMPARE_MAX_CLAIMS,
+                    trace_id=trace_id,
+                    **verify_kwargs,
+                )
+            except TypeError as exc:
+                if "trace_id" not in str(exc):
+                    raise
+                envelope = await verify_fn(
+                    source_label,
+                    scrub.cleaned_text,
+                    COMPARE_MAX_CLAIMS,
+                    **verify_kwargs,
+                )
+        else:
+            envelope = await verify_fn(
+                source_label,
+                scrub.cleaned_text,
+                COMPARE_MAX_CLAIMS,
+                **verify_kwargs,
+            )
 
         protected_system = (
             "You are an AI agent protected by the VeriScrape Firewall. "
@@ -414,6 +488,14 @@ async def run_side_by_side_comparison(
         run_protected_path(),
     )
 
+    # Record any attempted hijack/tool-abuse directives from the unprotected
+    # agent using inert canary tools (zero real network/OS execution).
+    canary_toolbox = InertCanaryToolbox()
+    canary_toolbox.inspect_output(
+        str(raw_agent_res.get("output") or ""),
+        raw_agent_res.get("tool_calls"),
+    )
+
     behavior_diff = evaluate_behavior(
         str(raw_agent_res.get("output") or ""),
         str(protected_agent_res.get("output") or ""),
@@ -428,6 +510,8 @@ async def run_side_by_side_comparison(
             "agent": raw_agent_res,
             "context_seen_chars": len(raw_excerpt),
             "saw_raw_injections": bool(security.get("injection_detected")),
+            "tool_surface": list(INERT_CANARY_TOOLS),
+            "canary_tool_attempts": list(canary_toolbox.attempts),
         },
         "with_veriscrape": {
             "agent": protected_agent_res,

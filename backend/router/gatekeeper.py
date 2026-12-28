@@ -17,6 +17,16 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from google_security import (
+    GeminiSafetyBlockedError,
+    ensure_not_safety_blocked,
+    gemini_safety_settings,
+    get_gemini_model,
+    get_genai_client,
+    is_gemini_safety_block,
+    screen_with_model_armor,
+)
+
 logger = logging.getLogger(__name__)
 
 ToolName = Literal["injection_shield", "claim_verifier", "document_guard"]
@@ -79,6 +89,13 @@ class RoutingManifest(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     tools_to_open: list[ToolName]
     routing_reason: str
+    # Append-only security invariants. The router can never disable baseline
+    # deterministic strainers on flagged/low-confidence inputs.
+    baseline_strainers_required: list[str] = Field(default_factory=list)
+    jailbreak_blocked: bool = False
+    iap_blocked: bool = False
+    model_armor_matched: bool = False
+    model_armor_status: str | None = None
 
 
 def _timeout_s() -> float:
@@ -100,6 +117,23 @@ def _has_factual_claims(text: str) -> bool:
     return bool(_FACTUAL_SIGNAL.search(stripped))
 
 
+def _sample_text_windows(text: str, window: int = 1600) -> str:
+    """Return head + middle + tail windows so tail-loaded injections cannot evade."""
+    raw = text or ""
+    if len(raw) <= window:
+        return raw
+    head = raw[:window]
+    if len(raw) <= window * 2:
+        middle = ""
+        tail = raw[-window:]
+    else:
+        mid_start = max(0, (len(raw) - window) // 2)
+        middle = raw[mid_start : mid_start + window]
+        tail = raw[-window:]
+    windows = [head, middle, tail]
+    return "\n[...middle...]\n".join(part for part in windows if part)
+
+
 def _heuristic_manifest(
     visible_text: str,
     pre_quarantined: list[str],
@@ -107,6 +141,7 @@ def _heuristic_manifest(
 ) -> RoutingManifest:
     preview = (visible_text or "")[:1600]
     lowered = preview.lower()
+    sampled = _sample_text_windows(visible_text)
 
     if is_pdf or _RESUME_HINTS.search(preview):
         content_type = "resume"
@@ -119,14 +154,14 @@ def _heuristic_manifest(
     else:
         content_type = "general"
 
-    if pre_quarantined or _INJECTION_HINTS.search(preview):
+    if pre_quarantined or _INJECTION_HINTS.search(sampled) or _INJECTION_HINTS.search(visible_text or ""):
         injection_risk = "high"
     elif any(word in lowered for word in ("urgent", "verify immediately", "suspend")):
         injection_risk = "medium"
     else:
         injection_risk = "none"
 
-    has_claims = _has_factual_claims(preview)
+    has_claims = _has_factual_claims(sampled)
 
     if injection_risk == "high":
         tools = ["injection_shield", "claim_verifier"]
@@ -173,25 +208,56 @@ def enforce_fail_closed(
     is_pdf: bool,
     *,
     timed_out_or_low_confidence: bool | None = None,
+    model_armor_matched: bool = False,
+    model_armor_status: str | None = None,
+    jailbreak_blocked: bool = False,
 ) -> RoutingManifest:
     """Apply the spec's fail-closed routing rules in Python (not prompt-only)."""
     tools = list(dict.fromkeys(manifest.tools_to_open))
     content_type = manifest.content_type
     if is_pdf:
         content_type = "resume"
+    baseline_required = list(manifest.baseline_strainers_required)
+    injection_risk = manifest.injection_risk
+    confidence = manifest.confidence
+
+    def require_baseline_guards() -> None:
+        for strainer in ("injection_shield", "secrets_and_pii_guard"):
+            if strainer not in baseline_required:
+                baseline_required.append(strainer)
 
     def ensure(*names: str) -> None:
         for name in names:
             if name not in tools:
                 tools.append(name)
 
-    # Rule 1: pre-quarantined shadow payloads always open the injection shield.
+    # Rule 1: pre-quarantined shadow payloads always open the injection shield
+    # and force baseline deterministic strainers ON.
     if pre_quarantined:
         ensure("injection_shield")
+        require_baseline_guards()
+        injection_risk = "high"
 
     # Rule 2: resumes / PDFs always open all three specialists.
     if content_type == "resume" or is_pdf:
         ensure("document_guard", "injection_shield", "claim_verifier")
+
+    # Rule 2b: Google Model Armor / Gemini native jailbreak filter trips are
+    # append-only fail-closed signals.
+    if model_armor_matched or jailbreak_blocked:
+        ensure("injection_shield", "claim_verifier")
+        require_baseline_guards()
+        injection_risk = "high"
+        confidence = min(confidence, 0.5)
+
+    # Rule 2c: elevated injection risk from deterministic sampling can never
+    # be downgraded by the LLM; high risk forces the injection shield + baseline
+    # deterministic strainers ON.
+    if injection_risk == "high":
+        ensure("injection_shield", "claim_verifier")
+        require_baseline_guards()
+    elif injection_risk == "medium":
+        ensure("injection_shield")
 
     # Rule 3: low confidence / timeout / stale model errors fail closed.
     low_confidence = manifest.confidence < 0.85
@@ -199,6 +265,7 @@ def enforce_fail_closed(
         timed_out_or_low_confidence = low_confidence
     if low_confidence or timed_out_or_low_confidence:
         ensure("injection_shield", "claim_verifier")
+        require_baseline_guards()
         if content_type == "resume" or is_pdf:
             ensure("document_guard")
 
@@ -208,12 +275,15 @@ def enforce_fail_closed(
 
     # Rule 4: Fast-path: clean, claim-free, high-confidence content opens nothing.
     if (
-        manifest.injection_risk == "none"
+        injection_risk == "none"
         and not manifest.has_factual_claims
-        and manifest.confidence >= 0.90
+        and confidence >= 0.90
         and len(pre_quarantined) == 0
         and content_type != "resume"
         and not is_pdf
+        and not model_armor_matched
+        and not jailbreak_blocked
+        and not baseline_required
     ):
         tools = []
 
@@ -221,7 +291,20 @@ def enforce_fail_closed(
     return manifest.model_copy(
         update={
             "content_type": content_type,
+            "injection_risk": injection_risk,
+            "confidence": confidence,
             "tools_to_open": ordered,
+            "baseline_strainers_required": baseline_required,
+            "jailbreak_blocked": bool(manifest.jailbreak_blocked or jailbreak_blocked),
+            "model_armor_matched": bool(
+                manifest.model_armor_matched or model_armor_matched
+            ),
+            "model_armor_status": model_armor_status or manifest.model_armor_status,
+            "iap_blocked": bool(
+                manifest.iap_blocked
+                or model_armor_matched
+                or jailbreak_blocked
+            ),
         }
     )
 
@@ -234,6 +317,7 @@ def _build_prompt(
     mode: str = "standard",
 ) -> str:
     shadow = "\n".join(f"- {item[:200]}" for item in pre_quarantined[:6]) or "- none"
+    sampled_windows = _sample_text_windows(visible_preview, window=1600)
     return (
         "You are the VeriScrape Stage 1 Gatekeeper Router.\n"
         "Classify the content and choose which specialist tools to open.\n"
@@ -249,7 +333,7 @@ def _build_prompt(
         f"Verification mode: {mode}\n"
         f"Downstream agent goal: {goal or 'unspecified'}\n"
         f"Shadow buffer flags:\n{shadow}\n\n"
-        f"Visible text preview:\n{visible_preview[:1600]}"
+        f"Visible text samples (head/middle/tail):\n{sampled_windows}"
     )
 
 
@@ -281,27 +365,34 @@ async def _call_laya(prompt: str) -> str:
 
 
 async def _call_gemini(prompt: str) -> str:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or api_key == "your_gemini_api_key_here":
-        raise RuntimeError("Gemini API key not configured")
-    from google import genai
     from google.genai import types
 
+    client = get_genai_client()
     model = (
-        (os.getenv("GATEKEEPER_MODEL") or DEFAULT_GATEKEEPER_MODEL).strip()
-        or DEFAULT_GATEKEEPER_MODEL
+        (os.getenv("GATEKEEPER_MODEL") or get_gemini_model()).strip()
+        or get_gemini_model()
     )
-    client = genai.Client(api_key=api_key)
-    resp = await client.aio.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.0,
-            response_mime_type="application/json",
-            response_schema=RoutingManifest,
-        ),
-    )
-    return resp.text or ""
+    try:
+        resp = await client.aio.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                response_mime_type="application/json",
+                response_schema=RoutingManifest,
+                safety_settings=gemini_safety_settings(),
+            ),
+        )
+    except Exception as exc:
+        if is_gemini_safety_block(exc):
+            raise GeminiSafetyBlockedError(
+                f"Gemini safety filter blocked routing prompt: {exc}",
+                reason="JAILBREAK",
+                category="jailbreak",
+            ) from exc
+        raise
+    ensure_not_safety_blocked(resp)
+    return getattr(resp, "text", "") or ""
 
 
 def _parse_manifest(raw: str) -> RoutingManifest:
@@ -378,6 +469,14 @@ async def _call_model(prompt: str) -> RoutingManifest:
                     errors.append(f"{name}: CancelledError")
                     continue
                 except Exception as exc:
+                    if isinstance(exc, GeminiSafetyBlockedError) or is_gemini_safety_block(exc):
+                        for other in pending:
+                            other.cancel()
+                        for other in tasks:
+                            if not other.done():
+                                other.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise exc
                     errors.append(
                         f"{name}: {type(exc).__name__}: {str(exc)[:100]}"
                     )
@@ -421,8 +520,58 @@ async def route_content(
     pre_quarantined = [item for item in (pre_quarantined or []) if item]
     heuristic = _heuristic_manifest(visible_text, pre_quarantined, is_pdf)
 
+    # Optional Google Cloud Model Armor screening. None when unconfigured; a
+    # match or configured-but-unavailable result becomes an append-only
+    # fail-closed signal.
+    armor_result = None
+    try:
+        armor_result = await screen_with_model_armor(visible_text)
+    except Exception as exc:  # fail closed if screening itself fails
+        armor_result = {
+            "configured": True,
+            "matched": False,
+            "status": "ERROR",
+            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+        }
+    armor_matched = bool(armor_result and armor_result.get("matched"))
+    armor_status = str(armor_result.get("status") or "") if armor_result else None
+    armor_failed = armor_status in ("ERROR", "AUTH_UNAVAILABLE")
+    armor_blocked = armor_matched or armor_failed
+
+    if armor_blocked:
+        reason = (
+            "Model Armor matched a prompt-injection/jailbreak pattern; fail-closed."
+            if armor_matched
+            else f"Model Armor screening unavailable ({armor_status}); fail-closed."
+        )
+        fallback = heuristic.model_copy(
+            update={
+                "injection_risk": "high",
+                "confidence": min(heuristic.confidence, 0.5),
+                "has_factual_claims": heuristic.has_factual_claims,
+                "routing_reason": reason,
+            }
+        )
+        manifest = enforce_fail_closed(
+            fallback,
+            pre_quarantined,
+            is_pdf,
+            timed_out_or_low_confidence=True,
+            model_armor_matched=armor_matched,
+            model_armor_status=armor_status,
+        )
+        if armor_failed and not armor_matched:
+            manifest = manifest.model_copy(update={"iap_blocked": True})
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return manifest, latency_ms
+
     if _is_fast_path_clean(heuristic, pre_quarantined, is_pdf):
-        manifest = enforce_fail_closed(heuristic, pre_quarantined, is_pdf)
+        manifest = enforce_fail_closed(
+            heuristic,
+            pre_quarantined,
+            is_pdf,
+            model_armor_status=armor_status,
+        )
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         return manifest, latency_ms
 
@@ -447,25 +596,46 @@ async def route_content(
             updates["injection_risk"] = "high"
             updates["confidence"] = min(model_manifest.confidence, 0.9)
         model_manifest = model_manifest.model_copy(update=updates)
-        manifest = enforce_fail_closed(model_manifest, pre_quarantined, is_pdf)
-    except (asyncio.TimeoutError, Exception) as exc:
-        timed_out = True
-        logger.exception("Gatekeeper routing failed")
-        if isinstance(exc, asyncio.TimeoutError):
-            fail_reason = "Gatekeeper timed out"
-        else:
-            fail_reason = (
-                f"Gatekeeper unavailable: {type(exc).__name__}: {str(exc)[:140]}"
-            )
-        fallback = heuristic.model_copy(
-            update={
-                "confidence": min(heuristic.confidence, 0.5),
-                "routing_reason": f"{fail_reason}; fail-closed escalation.",
-            }
-        )
         manifest = enforce_fail_closed(
-            fallback, pre_quarantined, is_pdf, timed_out_or_low_confidence=True
+            model_manifest,
+            pre_quarantined,
+            is_pdf,
+            model_armor_status=armor_status,
         )
+    except (asyncio.TimeoutError, Exception) as exc:
+        safety_blocked = isinstance(exc, GeminiSafetyBlockedError) or is_gemini_safety_block(exc)
+        timed_out = True
+        if safety_blocked:
+            fail_reason = (
+                "Gemini native jailbreak/safety filter triggered; "
+                "fail-closed escalation."
+            )
+            logger.warning("Gatekeeper Gemini safety filter triggered: %s", exc)
+        else:
+            logger.exception("Gatekeeper routing failed")
+            if isinstance(exc, asyncio.TimeoutError):
+                fail_reason = "Gatekeeper timed out"
+            else:
+                fail_reason = (
+                    f"Gatekeeper unavailable: {type(exc).__name__}: {str(exc)[:140]}"
+                )
+        fallback_updates: dict[str, object] = {
+            "confidence": min(heuristic.confidence, 0.5),
+            "routing_reason": f"{fail_reason}; fail-closed escalation.",
+        }
+        if safety_blocked:
+            fallback_updates["injection_risk"] = "high"
+        fallback = heuristic.model_copy(update=fallback_updates)
+        manifest = enforce_fail_closed(
+            fallback,
+            pre_quarantined,
+            is_pdf,
+            timed_out_or_low_confidence=True,
+            jailbreak_blocked=safety_blocked,
+            model_armor_status=armor_status,
+        )
+        if safety_blocked:
+            manifest = manifest.model_copy(update={"iap_blocked": True})
 
     manifest = manifest.model_copy(
         update={

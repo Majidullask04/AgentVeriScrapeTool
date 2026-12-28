@@ -150,3 +150,8 @@ class TrustEnvelope(BaseModel):
     dropped_items: list[DroppedItem] = Field(default_factory=list)
     trace_steps: list[TraceStep] = Field(default_factory=list)
     gatekeeper_notice: Optional[str] = None
+    # Additive fields: graceful degradation metadata when Google Search
+    # grounding is rate-limited/unavailable while security shielding succeeded.
+    grounding_degraded: bool = False
+    degraded_reason: Optional[str] = None
+    security_meta: Optional[dict] = None

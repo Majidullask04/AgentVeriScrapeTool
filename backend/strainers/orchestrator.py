@@ -113,26 +113,57 @@ async def run_stage2_strainers(
         start = time.perf_counter()
         try:
             result = await fn(context)
+            if not isinstance(result, StrainerResult):
+                raise TypeError("strainer must return StrainerResult")
             return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             from verifier import GroundingUnavailableError
 
+            elapsed = int((time.perf_counter() - start) * 1000)
+            # Graceful degradation: 429 RESOURCE_EXHAUSTED / 503
+            # GROUNDING_UNAVAILABLE must never cancel or discard other stage
+            # results (Injection Shield / Secrets & PII Guard scrubbing).
             if isinstance(exc, GroundingUnavailableError):
-                raise
+                return StrainerResult(
+                    name=name,
+                    stage=2,
+                    status="GROUNDING_DEGRADED",
+                    ms=elapsed,
+                    risk_tags=["grounding_degraded"],
+                    data={
+                        "grounding_degraded": True,
+                        "error": str(exc)[:220],
+                    },
+                )
+            from google_security import GeminiSafetyBlockedError, is_gemini_safety_block
+
+            if isinstance(exc, GeminiSafetyBlockedError) or is_gemini_safety_block(exc):
+                return StrainerResult(
+                    name=name,
+                    stage=2,
+                    status="JAILBREAK_BLOCKED",
+                    ms=elapsed,
+                    risk_tags=["gemini_jailbreak_block"],
+                    data={
+                        "jailbreak_blocked": True,
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    },
+                )
             return StrainerResult(
                 name=name,
                 stage=2,
                 status=f"ERROR:{type(exc).__name__}",
-                ms=int((time.perf_counter() - start) * 1000),
+                ms=elapsed,
                 data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
             )
 
     try:
-        results = await asyncio.wait_for(
+        raw_results = await asyncio.wait_for(
             asyncio.gather(
-                *[_run_one(name, fn) for name, fn in selected.items()]
+                *[_run_one(name, fn) for name, fn in selected.items()],
+                return_exceptions=True,
             ),
             timeout=timeout_s,
         )
@@ -147,6 +178,36 @@ async def run_stage2_strainers(
             f"Stage 2 semantic verification timed out after {timeout_s:.1f}s; fail-closed.",
         )
 
+    from verifier import GroundingUnavailableError
+
+    results: list[StrainerResult] = []
+    for (name, _fn), item in zip(selected.items(), raw_results):
+        if isinstance(item, GroundingUnavailableError):
+            results.append(
+                StrainerResult(
+                    name=name,
+                    stage=2,
+                    status="GROUNDING_DEGRADED",
+                    ms=int(timeout_s * 1000),
+                    risk_tags=["grounding_degraded"],
+                    data={"grounding_degraded": True, "error": str(item)[:220]},
+                )
+            )
+        elif isinstance(item, BaseException):
+            results.append(
+                StrainerResult(
+                    name=name,
+                    stage=2,
+                    status=f"ERROR:{type(item).__name__}",
+                    ms=0,
+                    data={"error": f"{type(item).__name__}: {str(item)[:180]}"},
+                )
+            )
+        else:
+            results.append(item)
+
+    # Injection Shield / Secrets Guard errors fail closed; grounding
+    # degradation is graceful and keeps security scrubbing results.
     errored = [r for r in results if r.status.startswith("ERROR:")]
     if errored:
         reasons = "; ".join(
@@ -355,7 +416,7 @@ def finalize_trust_envelope(
             or fail_closed
         ):
             status = "BLOCK"
-        elif disputed or deduped_dropped:
+        elif disputed or deduped_dropped or envelope.grounding_degraded:
             status = "WARN"
         else:
             status = "PASS"
@@ -399,5 +460,7 @@ def finalize_trust_envelope(
             ],
             "trace_steps": trace_steps,
             "gatekeeper_notice": notice,
+            "grounding_degraded": bool(envelope.grounding_degraded),
+            "degraded_reason": envelope.degraded_reason,
         }
     )

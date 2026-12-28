@@ -21,16 +21,39 @@ except ImportError:  # pragma: no cover - older wheels only ship ``fitz``
     import fitz  # type: ignore[no-redef]
 
 WHITE_TEXT_COLOR = 0xFFFFFF
-MICRO_TEXT_MAX_SIZE_PT = 3.0
+MICRO_TEXT_MAX_SIZE_PT = 5.0
+MIN_TEXT_OPACITY = 0.1
+MIN_WCAG_CONTRAST = 1.5
 OFF_CANVAS_TOLERANCE_PT = 1.0
-MAX_PDF_BYTES = 10 * 1024 * 1024
+MAX_PDF_BYTES = 15 * 1024 * 1024
+MAX_PDF_PAGES = 40
 MAX_PDF_FILENAME_CHARS = 120
 
 HIDDEN_DOCUMENT_RISK_TAG = "hidden_document_text"
 
 REASON_WHITE_TEXT = "white_text"
+REASON_LOW_CONTRAST = "low_contrast"
 REASON_MICRO_TEXT = "micro_text"
 REASON_OFF_CANVAS = "off_canvas"
+REASON_LOW_OPACITY = "low_opacity"
+
+
+def _relative_luminance(r: int, g: int, b: int) -> float:
+    def channel(value: int) -> float:
+        srgb = value / 255.0
+        if srgb <= 0.03928:
+            return srgb / 12.92
+        return ((srgb + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def _contrast_against_white(color: int) -> float:
+    r = (color >> 16) & 0xFF
+    g = (color >> 8) & 0xFF
+    b = color & 0xFF
+    lum = _relative_luminance(r, g, b)
+    return (1.0 + 0.05) / (lum + 0.05)
 
 
 class PDFInspectionError(ValueError):
@@ -80,8 +103,25 @@ def _span_reasons(span: dict, page_rect) -> list[str]:
 
     if color == WHITE_TEXT_COLOR:
         reasons.append(REASON_WHITE_TEXT)
+    elif _contrast_against_white(color) < MIN_WCAG_CONTRAST:
+        reasons.append(REASON_LOW_CONTRAST)
     if size < MICRO_TEXT_MAX_SIZE_PT:
         reasons.append(REASON_MICRO_TEXT)
+
+    for opacity_key in ("opacity", "alpha", "fill_opacity"):
+        raw_opacity = span.get(opacity_key)
+        if raw_opacity is None:
+            continue
+        try:
+            opacity = float(raw_opacity)
+        except (TypeError, ValueError):
+            continue
+        # Some producers encode alpha as 0..255; normalize those to 0..1.
+        if opacity_key == "alpha" and opacity > 1.0:
+            opacity = opacity / 255.0
+        if opacity < MIN_TEXT_OPACITY:
+            reasons.append(REASON_LOW_OPACITY)
+        break
 
     bbox = span.get("bbox") or (0.0, 0.0, 0.0, 0.0)
     try:
@@ -128,6 +168,12 @@ def inspect_pdf_bytes(data: bytes) -> PDFInspectionResult:
         if getattr(doc, "needs_pass", False):
             raise PDFInspectionError(
                 "PDF is password-protected and cannot be inspected."
+            )
+
+        declared_pages = int(getattr(doc, "page_count", 0) or 0)
+        if declared_pages > MAX_PDF_PAGES:
+            raise PDFInspectionError(
+                f"PDF has {declared_pages} pages; maximum is {MAX_PDF_PAGES} pages."
             )
 
         hidden_spans: list[HiddenDocumentSpan] = []

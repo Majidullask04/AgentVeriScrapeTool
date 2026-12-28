@@ -841,7 +841,10 @@ class TestFastAPIEndpoints(unittest.TestCase):
         self.assertEqual(r.status_code, 422)
         self.assertEqual(r.json()["detail"]["error"], "SCRAPE_BLOCKED")
 
-    def test_verify_503_grounding_unavailable(self):
+    def test_verify_grounding_unavailable_degrades_gracefully(self):
+        # Spec: grounding failure must NOT abort verification - the Stage 0/1
+        # security work is preserved and every claim is marked UNVERIFIED with
+        # no fallback sources (never a 503 that discards the scrubbing).
         with patch(
             "main.run_verification_pipeline",
             new=AsyncMock(side_effect=verifier.GroundingUnavailableError("Quota exceeded")),
@@ -850,8 +853,21 @@ class TestFastAPIEndpoints(unittest.TestCase):
                 "/api/verify",
                 json={"raw_text": "Python 3.12 was released in October 2023.", "max_claims": 2},
             )
-        self.assertEqual(r.status_code, 503)
-        self.assertEqual(r.json()["detail"]["error"], "GROUNDING_UNAVAILABLE")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["grounding_degraded"])
+        self.assertIn("grounding_degraded", body["security"]["risk_tags"])
+        self.assertEqual(body["overall_trust_score"], 0)
+        self.assertEqual(body["clean_agent_context"], "")
+        self.assertNotIn("Python 3.12 was released", body["sanitized_content"])
+        self.assertTrue(
+            any(d["category"] == "grounding_degraded" for d in body["dropped_items"])
+        )
+        for claim in body["claims"]:
+            self.assertEqual(claim["status"], "UNVERIFIED")
+            self.assertEqual(claim["sources"], [])
+        # Degraded envelopes must never be cached as authoritative.
+        self.assertEqual(len(main.cache), 0)
 
     def test_verify_imperative_instructions_stripped_before_extraction(self):
         raw = (

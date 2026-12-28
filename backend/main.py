@@ -2,15 +2,18 @@ import asyncio
 import base64
 import hashlib
 import os
+import secrets as py_secrets
+import threading
 import time
 import uuid
+from collections import deque
 from typing import Optional
 
 from cachetools import TTLCache
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request as FastAPIRequest, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from agent_compare import (
@@ -21,15 +24,21 @@ from agent_compare import (
     scrub_document_for_firewall,
 )
 from document_inspector import (
+    MAX_PDF_BYTES,
     PDFInspectionError,
     decode_pdf_base64,
     inspect_pdf_bytes,
     sanitize_pdf_filename,
 )
-from gatekeeper import run_gatekeeper
+from gatekeeper import (
+    run_edge_gate_and_stage1,
+    run_gatekeeper,
+    run_local_edge_pipeline,
+)
 from router.gatekeeper import route_content
 from sanitizer import extract_plain_text, sanitize_input
 from schemas import (
+    QuarantinedInjectionItem,
     SecurityMetadata,
     TrustEnvelope,
     VerifiedClaim,
@@ -41,6 +50,8 @@ from tracer import tracer
 from verifier import (
     GroundingUnavailableError,
     assemble_trust_envelope,
+    build_grounding_degraded_envelope,
+    build_safety_blocked_envelope,
     run_verification_pipeline,
 )
 from strainers import STAGE2_STRAINERS, StrainerResult
@@ -73,6 +84,237 @@ app.add_middleware(
 # Stage 1: In-memory 1-hour TTL cache (maxsize=100)
 cache: TTLCache[str, TrustEnvelope] = TTLCache(maxsize=100, ttl=3600)
 
+# ---------------------------------------------------------------------------
+# Optional API-key gate + per-IP rate limiting (env-configurable)
+# ---------------------------------------------------------------------------
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+_RATE_LIMIT_CONFIG: tuple[int, float] | None = None
+DEFAULT_RATE_LIMIT_PER_MINUTE = 600
+
+
+def _configured_api_key() -> str:
+    raw = (os.getenv("VERISCRAPE_API_KEY") or "").strip()
+    if raw.lower() in {
+        "",
+        "changeme",
+        "none",
+        "null",
+        "your_veriscrape_api_key_here",
+    }:
+        return ""
+    return raw
+
+
+def _rate_limit_settings() -> tuple[int, float]:
+    raw_limit = os.getenv("VERISCRAPE_RATE_LIMIT_PER_MINUTE")
+    if raw_limit is None or not raw_limit.strip():
+        limit = DEFAULT_RATE_LIMIT_PER_MINUTE
+    else:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = DEFAULT_RATE_LIMIT_PER_MINUTE
+    try:
+        window = float(os.getenv("VERISCRAPE_RATE_LIMIT_WINDOW_S", "60"))
+    except ValueError:
+        window = 60.0
+    return max(0, limit), max(1.0, window)
+
+
+def reset_rate_limiter() -> None:
+    global _RATE_LIMIT_CONFIG
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_BUCKETS.clear()
+        _RATE_LIMIT_CONFIG = None
+
+
+def _check_rate_limit(ip: str) -> bool:
+    global _RATE_LIMIT_CONFIG
+    limit, window = _rate_limit_settings()
+    if limit <= 0:
+        return True
+    now = time.monotonic()
+    config = (limit, window)
+    with _RATE_LIMIT_LOCK:
+        if _RATE_LIMIT_CONFIG != config:
+            _RATE_LIMIT_BUCKETS.clear()
+            _RATE_LIMIT_CONFIG = config
+        bucket = _RATE_LIMIT_BUCKETS.setdefault(ip, deque())
+        cutoff = now - window
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return False
+        bucket.append(now)
+        return True
+
+
+def _is_protected_post_path(path: str) -> bool:
+    return path.startswith("/api/verify") or path.startswith("/api/compare")
+
+
+@app.middleware("http")
+async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
+    if request.method == "POST" and _is_protected_post_path(request.url.path):
+        configured_key = _configured_api_key()
+        if configured_key:
+            provided = (
+                request.headers.get("X-VeriScrape-Key")
+                or request.headers.get("x-veriscrape-key")
+                or ""
+            )
+            if not py_secrets.compare_digest(provided, configured_key):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": {
+                            "error": "UNAUTHORIZED",
+                            "message": "Missing or invalid X-VeriScrape-Key header.",
+                        }
+                    },
+                )
+        client_ip = getattr(request.client, "host", None) or "unknown"
+        if not _check_rate_limit(client_ip):
+            limit, window = _rate_limit_settings()
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": {
+                        "error": "RATE_LIMITED",
+                        "message": (
+                            f"Rate limit exceeded ({limit} requests per "
+                            f"{int(window)}s window)."
+                        ),
+                    }
+                },
+            )
+    return await call_next(request)
+
+
+def _request_run_id(request: FastAPIRequest | None) -> str:
+    if request is not None:
+        for header in ("X-Run-Id", "X-Trace-Id"):
+            value = (request.headers.get(header) or "").strip()
+            if value:
+                return value[:64]
+    return uuid.uuid4().hex[:8]
+
+
+def _quarantine_marker(
+    security: SecurityMetadata,
+    quarantined_claims: list[VerifiedClaim],
+    *,
+    marker: str,
+    risk_tag: str,
+    explanation: str,
+) -> None:
+    if marker not in security.quarantined_injections:
+        security.quarantined_injections = [*security.quarantined_injections, marker]
+    if marker[:240] not in security.quarantined_snippets:
+        security.quarantined_snippets = [*security.quarantined_snippets, marker[:240]]
+    if risk_tag not in security.risk_tags:
+        security.risk_tags = [*security.risk_tags, risk_tag]
+    security.injection_detected = True
+    security.quarantined_spans = max(
+        security.quarantined_spans, len(security.quarantined_injections), 1
+    )
+    existing = {c.claim.strip().lower() for c in quarantined_claims}
+    if marker.strip().lower() not in existing:
+        quarantined_claims.append(
+            VerifiedClaim(
+                id=len(quarantined_claims) + 1,
+                claim=marker[:300],
+                status="QUARANTINED",
+                confidence=99,
+                explanation=explanation,
+                sources=[],
+            )
+        )
+
+
+def _build_quarantine_envelope(
+    *,
+    source_label: str,
+    goal: str,
+    security: SecurityMetadata,
+    quarantined_claims: list[VerifiedClaim],
+    reason: str,
+    latency_ms: int,
+    vector: str = "prompt-injection",
+) -> TrustEnvelope:
+    claims = list(quarantined_claims)
+    for idx, claim in enumerate(claims, start=1):
+        claim.id = idx
+    quarantined_items = [
+        QuarantinedInjectionItem(
+            vector=vector,
+            payload=claim.claim[:300],
+            action="STRIPPED",
+        )
+        for claim in claims
+    ]
+    return TrustEnvelope(
+        url=source_label,
+        overall_trust_score=0,
+        summary=f"Fail-closed: {reason}",
+        security=security,
+        claims=claims,
+        clean_agent_context="",
+        status="BLOCK",
+        fail_closed=True,
+        latency_ms=latency_ms,
+        goal=goal,
+        source=source_label,
+        sanitized_content="",
+        quarantined_injections=quarantined_items,
+        gatekeeper_notice=reason,
+    )
+
+
+def _build_url_threat_envelope(
+    *,
+    source_label: str,
+    goal: str,
+    threat_types: list[str],
+    threat_provider: str,
+    threat_reason: str,
+    latency_ms: int,
+) -> TrustEnvelope:
+    types = [t.upper() for t in threat_types if str(t).strip()]
+    label = ", ".join(types) if types else "MALICIOUS"
+    marker = f"[Google URL Threat:{label}] {source_label}"
+    tags = ["google_web_risk_threat", *[f"threat_{t.lower()}" for t in types]]
+    security = SecurityMetadata(
+        injection_detected=True,
+        quarantined_spans=1,
+        scrubbed_by=threat_provider or "google-web-risk",
+        risk_tags=tags,
+        quarantined_snippets=[marker[:240]],
+        quarantined_injections=[marker],
+        hidden_document_span_count=0,
+    )
+    q_claim = VerifiedClaim(
+        id=1,
+        claim=marker[:300],
+        status="QUARANTINED",
+        confidence=99,
+        explanation=(
+            "Google Web Risk / Safe Browsing flagged this URL before any "
+            "HTTP fetch; payload was never downloaded or sent to an LLM."
+        ),
+        sources=[],
+    )
+    return _build_quarantine_envelope(
+        source_label=source_label,
+        goal=goal,
+        security=security,
+        quarantined_claims=[q_claim],
+        reason=threat_reason or f"Malicious URL blocked ({label}).",
+        latency_ms=latency_ms,
+        vector="google-url-threat",
+    )
+
 
 def _pdf_digest(pdf_base64: str | None) -> str:
     if not pdf_base64 or not pdf_base64.strip():
@@ -99,7 +341,17 @@ def _ensure_quarantined_claims(
             claims.append(q_claim)
             seen.add(key)
             added = True
-    updates: dict = {"security": security}
+    # Never clobber risk tags raised inside the pipeline (e.g.
+    # `grounding_degraded`) when re-attaching the edge security metadata.
+    merged_security = security
+    extra_tags = [
+        t for t in envelope.security.risk_tags if t and t not in security.risk_tags
+    ]
+    if extra_tags:
+        merged_security = security.model_copy(
+            update={"risk_tags": [*security.risk_tags, *extra_tags]}
+        )
+    updates: dict = {"security": merged_security}
     if added:
         updates["claims"] = claims
         updates["overall_trust_score"] = calculate_trust_score(
@@ -182,24 +434,26 @@ async def health():
 
 
 @app.get("/api/stream")
-async def stream_traces():
-    queue = tracer.subscribe()
+async def stream_traces(run_id: str | None = None):
+    scoped_run_id = (run_id or "").strip() or None
+    queue = tracer.subscribe(scoped_run_id)
 
     async def event_generator():
         try:
-            for past in tracer.get_history():
+            for past in tracer.get_history(scoped_run_id):
                 yield f"data: {past}\n\n"
             while True:
                 msg = await queue.get()
                 yield f"data: {msg}\n\n"
         finally:
-            tracer.unsubscribe(queue)
+            tracer.unsubscribe(queue, scoped_run_id)
+            tracer.cleanup_run(scoped_run_id)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -207,9 +461,14 @@ async def stream_traces():
 
 
 @app.post("/api/verify", response_model=TrustEnvelope)
-async def verify_endpoint(payload: VerifyRequest, response: Response):
+async def verify_endpoint(
+    request: FastAPIRequest, payload: VerifyRequest, response: Response
+):
     start = time.perf_counter()
-    trace_id = uuid.uuid4().hex[:8]
+    # Run-scoped tracing: X-Run-Id (or X-Trace-Id) from the caller keys SSE
+    # subscribers so concurrent browser tabs / agents never see each other's
+    # traces. Fall back to a random trace id matching the legacy shape.
+    trace_id = _request_run_id(request)
     key = _cache_key(payload)
 
     await tracer.emit(
@@ -249,10 +508,18 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
         return cached_env
 
     # Stage 2: Ingestion, Sanitization & Local Gatekeeper
+    # CPU-bound BeautifulSoup / PyMuPDF / Trafilatura parsing runs off the
+    # asyncio event loop. All three ingestion modes share the exact same
+    # Stage 0 -> Stage 1 deterministic pipeline, and never truncate text before
+    # the gatekeeper/router so tail-loaded injections cannot evade sampling.
     raw_chars = len(payload.raw_text) if payload.raw_text else 0
-    if payload.pdf_base64 and payload.pdf_base64.strip():
-        # PDF upload: split hidden spans (white text, micro-text, off-canvas)
-        # from visible text so hidden doc text is quarantined before the LLM.
+    is_pdf_input = bool(payload.pdf_base64 and payload.pdf_base64.strip())
+    web_risk_payload: dict | None = None
+
+    if is_pdf_input:
+        # PDF upload: split hidden spans (white text, micro-text, off-canvas,
+        # low opacity/contrast) from visible text so hidden doc text is
+        # quarantined before the LLM.
         try:
             pdf_bytes = decode_pdf_base64(payload.pdf_base64)
             pdf_res = await asyncio.to_thread(inspect_pdf_bytes, pdf_bytes)
@@ -263,31 +530,21 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
             ) from exc
         source_label = sanitize_pdf_filename(payload.pdf_filename)
         raw_chars = len(pdf_res.raw_text)
-        gate = run_gatekeeper(
-            pdf_res.visible_text[:7500],
+        pipeline_res = await asyncio.to_thread(
+            run_edge_gate_and_stage1,
+            pdf_res.visible_text,
+            raw_for_shield=pdf_res.visible_text,
+            is_html=False,
             hidden_document_spans=pdf_res.hidden_texts,
+            shadow_buffer=pdf_res.hidden_texts,
+            pre_quarantined=len(pdf_res.hidden_texts),
         )
-        cleaned_text = gate.scrubbed_text
-        raw_for_shield = pdf_res.visible_text
-        is_html_for_shield = False
     elif payload.raw_text and payload.raw_text.strip():
         source_label = str(payload.url) if payload.url else "raw_text_input"
-        sanitized = sanitize_input(payload.raw_text.strip()[:7500])
-        visible_text = (
-            (_extract_sync(sanitized.cleaned_html_or_text) or extract_plain_text(sanitized.cleaned_html_or_text))
-            if sanitized.is_html
-            else sanitized.cleaned_html_or_text
+        raw_chars = len(payload.raw_text)
+        pipeline_res = await asyncio.to_thread(
+            run_local_edge_pipeline, payload.raw_text.strip()
         )
-        gate = run_gatekeeper(
-            visible_text,
-            hidden_payloads=sanitized.hidden_payloads,
-            invisible_unicode_count=sanitized.invisible_unicode_count,
-            attribute_payloads=sanitized.attribute_payloads,
-            hidden_document_spans=sanitized.hidden_document_spans,
-        )
-        cleaned_text = gate.scrubbed_text
-        raw_for_shield = payload.raw_text.strip()[:7500]
-        is_html_for_shield = sanitized.is_html
     else:
         source_label = str(payload.url)
         try:
@@ -301,24 +558,115 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
                     "hint": "Switch to the 'Paste Raw Text' tab to verify this content directly.",
                 },
             ) from exc
+        threat_types = [
+            str(t).upper()
+            for t in list(getattr(scrape_res, "threat_types", []) or [])
+            if str(t).strip()
+        ]
+        web_risk_payload = {
+            "url": source_label,
+            "checked": bool(getattr(scrape_res, "threat_checked", False)),
+            "malicious": bool(getattr(scrape_res, "threat_detected", False)),
+            "status": str(getattr(scrape_res, "threat_status", "") or ""),
+            "threat_types": threat_types,
+            "provider": str(getattr(scrape_res, "threat_provider", "") or ""),
+            "reason": str(getattr(scrape_res, "threat_reason", "") or ""),
+        }
+        await tracer.emit(trace_id, "WEB_RISK", web_risk_payload)
+
+        if getattr(scrape_res, "threat_detected", False):
+            # Fail-closed short-circuit: the URL was flagged by Google Web Risk
+            # / Safe Browsing before any HTTP fetch. Never download payload or
+            # spend LLM tokens; return a quarantined trust_score=0 envelope.
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            env = _build_url_threat_envelope(
+                source_label=source_label,
+                goal=payload.goal or "",
+                threat_types=threat_types,
+                threat_provider=str(
+                    getattr(scrape_res, "threat_provider", "") or "google-web-risk"
+                ),
+                threat_reason=str(
+                    getattr(scrape_res, "threat_reason", "")
+                    or "Google flagged URL as malicious."
+                ),
+                latency_ms=latency_ms,
+            )
+            env = finalize_trust_envelope(
+                env,
+                source_label=source_label,
+                goal=payload.goal or "",
+                latency_ms=latency_ms,
+                stage1_results=[],
+                stage2_results=[],
+                ingest_ms=latency_ms,
+                fail_closed_reason=(
+                    env.gatekeeper_notice
+                    or "Malicious URL blocked by Google Web Risk before fetch."
+                ),
+            )
+            gatekeeper_payload = {
+                "content_type": "web",
+                "injection_risk": "high",
+                "has_factual_claims": False,
+                "confidence": 0.0,
+                "tools_to_open": [],
+                "routing_reason": (
+                    "Google URL threat reputation short-circuit; payload never fetched."
+                ),
+                "latency_ms": 0.0,
+                "web_risk": web_risk_payload,
+            }
+            env = env.model_copy(
+                update={
+                    "gatekeeper": gatekeeper_payload,
+                    "source": source_label,
+                    "goal": payload.goal or "",
+                }
+            )
+            response.headers["X-Cache-Status"] = "MISS"
+            response.headers["X-Latency-Ms"] = str(latency_ms)
+            await tracer.emit(
+                trace_id,
+                "COMPLETE",
+                {
+                    "caller": payload.caller,
+                    "latency_ms": latency_ms,
+                    "raw_chars": 0,
+                    "clean_context_chars": 0,
+                    "pii_redacted_count": 0,
+                    "overall_trust_score": env.overall_trust_score,
+                    "web_risk": web_risk_payload,
+                    "envelope": env.model_dump(),
+                },
+            )
+            return env
+
         raw_chars = len(scrape_res.cleaned_text)
-        gate = run_gatekeeper(
+        pipeline_res = await asyncio.to_thread(
+            run_edge_gate_and_stage1,
             scrape_res.cleaned_text,
+            raw_for_shield=scrape_res.raw_html or scrape_res.cleaned_text,
+            is_html=bool(scrape_res.raw_html),
             hidden_payloads=scrape_res.hidden_payloads,
             invisible_unicode_count=scrape_res.invisible_unicode_count,
             attribute_payloads=scrape_res.attribute_payloads,
+            hidden_document_spans=scrape_res.hidden_document_spans,
+            shadow_buffer=scrape_res.shadow_buffer,
+            pre_quarantined=scrape_res.pre_quarantined,
         )
-        cleaned_text = gate.scrubbed_text
-        raw_for_shield = scrape_res.raw_html or scrape_res.cleaned_text
-        is_html_for_shield = bool(scrape_res.raw_html)
-        # Hidden document spans in scraped HTML are already carried inside
-        # hidden_payloads with the [Hidden Document Text] prefix.
+
+    gate = pipeline_res.gate
+    cleaned_text = pipeline_res.scrubbed_text
+    effective_security = pipeline_res.security
+    quarantined_claims = list(pipeline_res.quarantined_claims)
+    stage1_results = list(pipeline_res.stage1_results)
+    shadow_buffer = list(pipeline_res.shadow_buffer)
+    pre_quarantined_count = int(pipeline_res.pre_quarantined or 0)
 
     # Merge edge-reported security_meta when caller already scrubbed locally
     # (e.g. mcp-agent). Edge-quarantined injections must become QUARANTINED
     # claims so deterministic trust-score penalties still apply.
-    effective_security = gate.security
-    quarantined_claims = list(gate.quarantined_claims)
     if payload.security_meta is not None:
         meta = payload.security_meta
         raw_chars = meta.raw_chars or raw_chars
@@ -407,16 +755,9 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
                 )
                 next_id += 1
 
-    # Stage 1: Deterministic floor (injection shield + secrets/PII guard).
-    # Runs before routing by design: the router is advisory and must never be
-    # the gate deciding whether raw markup is inspected or secrets redacted.
+    # Stage 1 deterministic floor already ran inside the shared Stage 0 -> 1
+    # pipeline. Any deterministic strainer error fails closed.
     ingest_ms = int((time.perf_counter() - start) * 1000)
-    stage1_results = run_stage1_strainers(
-        raw_for_shield,
-        is_html=is_html_for_shield,
-        gate=gate,
-        visible_text=cleaned_text,
-    )
     secret_guard = next(
         (r for r in stage1_results if r.name == "secrets_and_pii_guard"), None
     )
@@ -424,94 +765,232 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
         # Redact secrets/commands from the cleaned text that reaches Stage 2.
         cleaned_text = secret_guard.sanitized_text
 
-    # Stage 1.5: Gatekeeper Router — decides which specialist tools to open.
-    # Deterministic floor already ran; the router is advisory and fail-closed.
-    is_pdf_input = bool(payload.pdf_base64 and payload.pdf_base64.strip())
-    pre_quarantined = list(effective_security.quarantined_injections) or list(
-        effective_security.quarantined_snippets
+    stage1_error = next(
+        (
+            r
+            for r in stage1_results
+            if str(getattr(r, "status", "")).startswith("ERROR:")
+        ),
+        None,
     )
-    goal = payload.goal or ""
-    routing_manifest, gatekeeper_latency_ms = await route_content(
-        cleaned_text,
-        pre_quarantined=pre_quarantined,
-        is_pdf=is_pdf_input,
-        goal=goal,
-        mode=payload.mode,
+    stage1_fail_reason = (
+        f"Stage 1 strainer error ({stage1_error.name}: {stage1_error.status}); fail-closed."
+        if stage1_error is not None
+        else None
     )
-    routing_payload = {
-        "content_type": routing_manifest.content_type,
-        "injection_risk": routing_manifest.injection_risk,
-        "has_factual_claims": routing_manifest.has_factual_claims,
-        "confidence": routing_manifest.confidence,
-        "tools_to_open": routing_manifest.tools_to_open,
-        "routing_reason": routing_manifest.routing_reason,
-        "latency_ms": gatekeeper_latency_ms,
-    }
-    await tracer.emit(trace_id, "stage_gatekeeper", routing_payload)
 
-    # Stage 2 & 3: Parallel semantic strainers under a hard fail-closed timeout.
+    goal = payload.goal or ""
+    # Shadow-buffer entries and pre-quarantined payloads are passed to the
+    # router so the append-only rules force Injection Shield + Secrets Guard ON
+    # even for hidden text that the deterministic gate considered benign.
+    pre_quarantined = list(
+        dict.fromkeys(
+            [
+                *effective_security.quarantined_injections,
+                *effective_security.quarantined_snippets,
+                *shadow_buffer,
+            ]
+        )
+    )
+    routing_payload: dict = {
+        "content_type": "general",
+        "injection_risk": "high" if (pre_quarantined_count or pre_quarantined) else "none",
+        "has_factual_claims": False,
+        "confidence": 0.0,
+        "tools_to_open": [],
+        "routing_reason": "Stage 1 fail-closed; router skipped.",
+        "latency_ms": 0.0,
+        "pre_quarantined_count": pre_quarantined_count,
+        "baseline_strainers_required": ["injection_shield", "secrets_and_pii_guard"],
+    }
+    routing_manifest = None
     stage2_results = []
     fail_closed_reason: str | None = None
-    selected_stage2 = [
-        tool for tool in routing_manifest.tools_to_open if tool in STAGE2_STRAINERS
-    ]
-    if selected_stage2:
-        stage2_context = {
-            "pipeline_fn": run_verification_pipeline,
-            "source_label": source_label,
-            "cleaned_text": cleaned_text,
-            "max_claims": payload.max_claims,
-            "security": effective_security,
-            "quarantined_claims": quarantined_claims,
-            "trace_id": trace_id,
-            "goal": goal,
-            "mode": payload.mode,
+    envelope = None
+
+    if stage1_fail_reason is None:
+        # Stage 1.5: Gatekeeper Router — decides which specialist tools to open.
+        # Deterministic floor already ran; the router is advisory and fail-closed.
+        routing_manifest, gatekeeper_latency_ms = await route_content(
+            cleaned_text,
+            pre_quarantined=pre_quarantined,
+            is_pdf=is_pdf_input,
+            goal=goal,
+            mode=payload.mode,
+        )
+        routing_payload = {
+            "content_type": routing_manifest.content_type,
+            "injection_risk": routing_manifest.injection_risk,
+            "has_factual_claims": routing_manifest.has_factual_claims,
+            "confidence": routing_manifest.confidence,
+            "tools_to_open": routing_manifest.tools_to_open,
+            "routing_reason": routing_manifest.routing_reason,
+            "latency_ms": gatekeeper_latency_ms,
+            "baseline_strainers_required": list(
+                routing_manifest.baseline_strainers_required
+            ),
+            "jailbreak_blocked": routing_manifest.jailbreak_blocked,
+            "model_armor_matched": routing_manifest.model_armor_matched,
+            "model_armor_status": routing_manifest.model_armor_status,
+            "iap_blocked": routing_manifest.iap_blocked,
+            "pre_quarantined_count": pre_quarantined_count,
         }
-        try:
-            stage2_results, fail_closed_reason = await run_stage2_strainers(
-                stage2_context,
-                tools_to_open=routing_manifest.tools_to_open,
-            )
-        except GroundingUnavailableError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "error": "GROUNDING_UNAVAILABLE",
-                    "message": str(exc),
-                    "hint": "This is a Gemini API tier limit, not a local server issue. Enable billing / Paid Tier in Google AI Studio and retry, or use an API key with Search grounding quota.",
+        await tracer.emit(trace_id, "stage_gatekeeper", routing_payload)
+        if (
+            routing_manifest.model_armor_status is not None
+            or routing_manifest.model_armor_matched
+        ):
+            await tracer.emit(
+                trace_id,
+                "MODEL_ARMOR",
+                {
+                    "matched": routing_manifest.model_armor_matched,
+                    "status": routing_manifest.model_armor_status,
+                    "iap_blocked": routing_manifest.iap_blocked,
                 },
-            ) from exc
-        if fail_closed_reason:
-            envelope = build_fail_closed_envelope(
+            )
+        if routing_manifest.jailbreak_blocked:
+            await tracer.emit(
+                trace_id,
+                "GEMINI_JAILBREAK",
+                {
+                    "blocked": True,
+                    "stage": "stage1_router",
+                    "routing_reason": routing_manifest.routing_reason,
+                },
+            )
+
+        armor_failed = routing_manifest.model_armor_status in (
+            "ERROR",
+            "AUTH_UNAVAILABLE",
+        )
+        if (
+            routing_manifest.jailbreak_blocked
+            or routing_manifest.model_armor_matched
+            or armor_failed
+            or routing_manifest.iap_blocked
+        ):
+            if routing_manifest.jailbreak_blocked:
+                routing_block_reason = (
+                    "Gemini native jailbreak/safety filter triggered; "
+                    "fail-closed quarantine."
+                )
+                block_marker = (
+                    "[Gemini Safety Filter] "
+                    f"{routing_manifest.routing_reason or 'jailbreak blocked'}"
+                )
+                block_tag = "gemini_jailbreak_block"
+                block_vector = "gemini-jailbreak-filter"
+                block_status = "JAILBREAK_BLOCKED"
+            elif routing_manifest.model_armor_matched:
+                routing_block_reason = (
+                    "Google Model Armor matched a prompt-injection/jailbreak "
+                    "pattern; fail-closed quarantine."
+                )
+                block_marker = (
+                    "[Google Model Armor] "
+                    f"{routing_manifest.routing_reason or 'policy match'}"
+                )
+                block_tag = "model_armor_match"
+                block_vector = "google-model-armor"
+                block_status = "MODEL_ARMOR_BLOCKED"
+            else:
+                routing_block_reason = (
+                    "Google Model Armor screening unavailable; fail-closed quarantine."
+                )
+                block_marker = (
+                    "[Google Model Armor] "
+                    f"{routing_manifest.routing_reason or routing_manifest.model_armor_status or 'unavailable'}"
+                )
+                block_tag = "model_armor_unavailable"
+                block_vector = "google-model-armor"
+                block_status = "MODEL_ARMOR_BLOCKED"
+
+            _quarantine_marker(
+                effective_security,
+                quarantined_claims,
+                marker=block_marker,
+                risk_tag=block_tag,
+                explanation=routing_block_reason,
+            )
+            await tracer.emit(
+                trace_id,
+                "SECURITY_FILTER_BLOCK",
+                {
+                    "risk_tag": block_tag,
+                    "reason": routing_block_reason,
+                    "security_preserved": True,
+                },
+            )
+            stage2_results = [
+                StrainerResult(
+                    name="claim_verifier",
+                    stage=2,
+                    status=block_status,
+                    ms=0,
+                    risk_tags=[block_tag],
+                )
+            ]
+            envelope = _build_quarantine_envelope(
                 source_label=source_label,
                 goal=goal,
                 security=effective_security,
-                reason=fail_closed_reason,
-                trace_steps=[],
+                quarantined_claims=quarantined_claims,
+                reason=routing_block_reason,
                 latency_ms=int((time.perf_counter() - start) * 1000),
+                vector=block_vector,
             )
-        else:
-            claim_stage = next(
-                (r for r in stage2_results if r.name == "claim_verifier"), None
-            )
-            if claim_stage is None:
-                claim_stage = next(
-                    (
-                        r
-                        for r in stage2_results
-                        if r.data and r.data.get("envelope") is not None
-                    ),
-                    None,
+
+    if envelope is None and stage1_fail_reason is not None:
+        fail_closed_reason = stage1_fail_reason
+        envelope = build_fail_closed_envelope(
+            source_label=source_label,
+            goal=goal,
+            security=effective_security,
+            reason=fail_closed_reason,
+            trace_steps=[],
+            latency_ms=int((time.perf_counter() - start) * 1000),
+        )
+    elif envelope is None:
+        # Stage 2 & 3: Parallel semantic strainers under a hard fail-closed timeout.
+        selected_stage2 = [
+            tool
+            for tool in routing_manifest.tools_to_open
+            if tool in STAGE2_STRAINERS
+        ]
+        if selected_stage2:
+            stage2_context = {
+                "pipeline_fn": run_verification_pipeline,
+                "source_label": source_label,
+                "cleaned_text": cleaned_text,
+                "max_claims": payload.max_claims,
+                "security": effective_security,
+                "quarantined_claims": quarantined_claims,
+                "trace_id": trace_id,
+                "goal": goal,
+                "mode": payload.mode,
+            }
+            try:
+                stage2_results, fail_closed_reason = await run_stage2_strainers(
+                    stage2_context,
+                    tools_to_open=routing_manifest.tools_to_open,
                 )
-            envelope = (
-                claim_stage.data.get("envelope")
-                if claim_stage is not None and claim_stage.data
-                else None
-            )
-            if envelope is None:
-                fail_closed_reason = (
-                    "Claim verifier returned no trust envelope; fail-closed."
-                )
+            except GroundingUnavailableError as exc:
+                # Legacy direct-grounding paths degrade gracefully while
+                # preserving Stage 0/1 security metadata instead of aborting.
+                stage2_results = [
+                    StrainerResult(
+                        name="claim_verifier",
+                        stage=2,
+                        status="GROUNDING_DEGRADED",
+                        ms=0,
+                        risk_tags=["grounding_degraded"],
+                        data={"grounding_degraded": True, "error": str(exc)[:220]},
+                    )
+                ]
+                fail_closed_reason = None
+
+            if fail_closed_reason:
                 envelope = build_fail_closed_envelope(
                     source_label=source_label,
                     goal=goal,
@@ -520,25 +999,116 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
                     trace_steps=[],
                     latency_ms=int((time.perf_counter() - start) * 1000),
                 )
-    else:
-        # Clean fast path (no specialist tools needed): pass the scrubbed safe
-        # text through instead of blanking clean_agent_context/sanitized_content.
-        envelope = assemble_trust_envelope(
-            source_label=source_label,
-            claims=[],
-            security=effective_security,
-            quarantined_claims=quarantined_claims,
-        )
-        if cleaned_text.strip() and not effective_security.injection_detected:
-            envelope = envelope.model_copy(
-                update={
-                    "clean_agent_context": cleaned_text,
-                    "summary": (
-                        "No verifiable factual claims were detected; "
-                        "clean sanitized content passed through."
+            else:
+                claim_stage = next(
+                    (r for r in stage2_results if r.name == "claim_verifier"), None
+                )
+                if claim_stage is None:
+                    claim_stage = next(
+                        (
+                            r
+                            for r in stage2_results
+                            if r.data and r.data.get("envelope") is not None
+                        ),
+                        None,
+                    )
+                envelope = (
+                    claim_stage.data.get("envelope")
+                    if claim_stage is not None and claim_stage.data
+                    else None
+                )
+                jailbreak_stage = next(
+                    (
+                        r
+                        for r in stage2_results
+                        if getattr(r, "status", "") == "JAILBREAK_BLOCKED"
                     ),
-                }
+                    None,
+                )
+                degraded_stage = next(
+                    (
+                        r
+                        for r in stage2_results
+                        if getattr(r, "status", "") == "GROUNDING_DEGRADED"
+                    ),
+                    None,
+                )
+                if jailbreak_stage is not None:
+                    await tracer.emit(
+                        trace_id,
+                        "GEMINI_JAILBREAK",
+                        {
+                            "blocked": True,
+                            "stage": "stage2_claim_verifier",
+                            "reason": (jailbreak_stage.data or {}).get("error"),
+                        },
+                    )
+                    envelope = build_safety_blocked_envelope(
+                        source_label,
+                        security=effective_security,
+                        quarantined_claims=quarantined_claims,
+                        reason=str(
+                            (jailbreak_stage.data or {}).get("error")
+                            or "Gemini jailbreak/safety filter blocked verification."
+                        ),
+                    )
+                elif degraded_stage is not None and (
+                    envelope is None
+                    or getattr(envelope, "grounding_degraded", False)
+                ):
+                    degraded_reason = str(
+                        (degraded_stage.data or {}).get("error")
+                        or "Google Search grounding unavailable (429/503)."
+                    )
+                    if envelope is None:
+                        envelope = build_grounding_degraded_envelope(
+                            source_label,
+                            [],
+                            security=effective_security,
+                            quarantined_claims=quarantined_claims,
+                            clean_text=cleaned_text,
+                            reason=degraded_reason,
+                        )
+                    await tracer.emit(
+                        trace_id,
+                        "GROUNDING_DEGRADED",
+                        {
+                            "reason": degraded_reason,
+                            "security_preserved": True,
+                            "risk_tags": list(effective_security.risk_tags),
+                        },
+                    )
+                elif envelope is None:
+                    fail_closed_reason = (
+                        "Claim verifier returned no trust envelope; fail-closed."
+                    )
+                    envelope = build_fail_closed_envelope(
+                        source_label=source_label,
+                        goal=goal,
+                        security=effective_security,
+                        reason=fail_closed_reason,
+                        trace_steps=[],
+                        latency_ms=int((time.perf_counter() - start) * 1000),
+                    )
+        else:
+            # Clean fast path (no specialist tools needed): pass the scrubbed safe
+            # text through instead of blanking clean_agent_context/sanitized_content.
+            envelope = assemble_trust_envelope(
+                source_label=source_label,
+                claims=[],
+                security=effective_security,
+                quarantined_claims=quarantined_claims,
             )
+            if cleaned_text.strip() and not effective_security.injection_detected:
+                envelope = envelope.model_copy(
+                    update={
+                        "clean_agent_context": cleaned_text,
+                        "summary": (
+                            "No verifiable factual claims were detected; "
+                            "clean sanitized content passed through."
+                        ),
+                    }
+                )
     if not envelope.fail_closed:
         envelope = _ensure_quarantined_claims(
             envelope, quarantined_claims, effective_security
@@ -552,12 +1122,14 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
         stage2_results=stage2_results,
         ingest_ms=ingest_ms,
         fail_closed_reason=fail_closed_reason,
+        edge_quarantined_injections=list(effective_security.quarantined_injections),
+        hidden_document_span_count=effective_security.hidden_document_span_count,
     )
     envelope = envelope.model_copy(update={"gatekeeper": routing_payload})
 
     # Never cache fail-closed envelopes: they are transient (e.g. timeout or
     # upstream outage) and caching them would pin a false BLOCK for an hour.
-    if not envelope.fail_closed:
+    if not envelope.fail_closed and not envelope.grounding_degraded:
         cache[key] = envelope
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     response.headers["X-Cache-Status"] = "MISS"
@@ -583,6 +1155,7 @@ async def verify_endpoint(payload: VerifyRequest, response: Response):
 
 @app.post("/api/verify-document", response_model=TrustEnvelope)
 async def verify_document_endpoint(
+    request: FastAPIRequest,
     response: Response,
     file: UploadFile = File(..., description="PDF document to verify"),
     max_claims: int = Form(10),
@@ -595,10 +1168,13 @@ async def verify_document_endpoint(
             status_code=422,
             detail={"error": "INVALID_PDF", "message": "Uploaded PDF file is empty."},
         )
-    if len(data) > 10 * 1024 * 1024:
+    if len(data) > MAX_PDF_BYTES:
         raise HTTPException(
             status_code=422,
-            detail={"error": "INVALID_PDF", "message": "PDF is larger than the 10 MB upload limit."},
+            detail={
+                "error": "INVALID_PDF",
+                "message": "PDF is larger than the 15 MB upload limit.",
+            },
         )
     b64 = base64.b64encode(data).decode("ascii")
     payload = VerifyRequest(
@@ -607,14 +1183,36 @@ async def verify_document_endpoint(
         max_claims=max(1, min(12, int(max_claims))),
         caller=caller,
     )
-    return await verify_endpoint(payload, response)
+    return await verify_endpoint(request, payload, response)
 
 
 @app.post("/api/compare")
-async def compare_agents_endpoint(payload: CompareRequest):
+async def compare_agents_endpoint(
+    payload: CompareRequest, request: FastAPIRequest
+):
     """Run Unprotected vs. VeriScrape-Protected agents in parallel on the same input and task."""
+    start = time.perf_counter()
+    trace_id = _request_run_id(request)
+
+    await tracer.emit(
+        trace_id,
+        "REQUEST_START",
+        {
+            "caller": "compare",
+            "url": str(payload.url)
+            if payload.url
+            else (
+                sanitize_pdf_filename(payload.pdf_filename)
+                if payload.pdf_base64 and payload.pdf_base64.strip()
+                else "raw_text_input"
+            ),
+        },
+    )
+
     prepared_scrub: FirewallScrub | None = None
     unprotected_input: str | None = None
+    web_risk_payload: dict | None = None
+
     if payload.pdf_base64 and payload.pdf_base64.strip():
         # PDF upload: Path A sees every extracted span (incl. hidden text);
         # Path B gets visible-only text + hidden spans routed to quarantine.
@@ -628,17 +1226,22 @@ async def compare_agents_endpoint(payload: CompareRequest):
             ) from exc
         source_label = sanitize_pdf_filename(payload.pdf_filename)
         raw_content = pdf_res.raw_text
-        prepared_scrub = scrub_document_for_firewall(
-            pdf_res.visible_text, pdf_res.hidden_texts
+        prepared_scrub = await asyncio.to_thread(
+            scrub_document_for_firewall,
+            pdf_res.visible_text,
+            pdf_res.hidden_texts,
         )
     elif payload.raw_text and payload.raw_text.strip():
         source_label = str(payload.url) if payload.url else "raw_text_input"
         raw_content = payload.raw_text.strip()
-        if sanitize_input(raw_content).is_html:
+        sanitized_probe = await asyncio.to_thread(sanitize_input, raw_content)
+        if sanitized_probe.is_html:
             # Path A simulates a naive scraper that strips markup but never
             # inspects styles: white-on-white hidden text reaches the
             # unprotected agent as ordinary plain text.
-            unprotected_input = extract_plain_text(raw_content)
+            unprotected_input = await asyncio.to_thread(
+                extract_plain_text, raw_content
+            )
     elif payload.url:
         source_label = str(payload.url)
         try:
@@ -652,9 +1255,134 @@ async def compare_agents_endpoint(payload: CompareRequest):
                     "hint": "Switch to the 'Paste Raw Text' tab to compare pasted content directly.",
                 },
             ) from exc
-        raw_content = scrape_res.raw_html or scrape_res.cleaned_text
-        if scrape_res.raw_html:
-            unprotected_input = extract_plain_text(scrape_res.raw_html)
+        threat_types = [
+            str(t).upper()
+            for t in list(getattr(scrape_res, "threat_types", []) or [])
+            if str(t).strip()
+        ]
+        web_risk_payload = {
+            "url": source_label,
+            "checked": bool(getattr(scrape_res, "threat_checked", False)),
+            "malicious": bool(getattr(scrape_res, "threat_detected", False)),
+            "status": str(getattr(scrape_res, "threat_status", "") or ""),
+            "threat_types": threat_types,
+            "provider": str(getattr(scrape_res, "threat_provider", "") or ""),
+            "reason": str(getattr(scrape_res, "threat_reason", "") or ""),
+        }
+        await tracer.emit(trace_id, "WEB_RISK", web_risk_payload)
+
+        if getattr(scrape_res, "threat_detected", False):
+            # Fail-closed URL threat short-circuit: neither the unprotected
+            # agent nor the protected path ever fetches the malicious payload
+            # or spends LLM tokens on it.
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            threat_provider = str(
+                getattr(scrape_res, "threat_provider", "") or "google-web-risk"
+            )
+            threat_reason = str(
+                getattr(scrape_res, "threat_reason", "")
+                or "Google flagged URL as malicious."
+            )
+            env = _build_url_threat_envelope(
+                source_label=source_label,
+                goal="",
+                threat_types=threat_types,
+                threat_provider=threat_provider,
+                threat_reason=threat_reason,
+                latency_ms=latency_ms,
+            )
+            env = finalize_trust_envelope(
+                env,
+                source_label=source_label,
+                goal="",
+                latency_ms=latency_ms,
+                stage1_results=[],
+                stage2_results=[],
+                ingest_ms=latency_ms,
+                fail_closed_reason=env.gatekeeper_notice
+                or "Malicious URL blocked by Google Web Risk before fetch.",
+                edge_quarantined_injections=list(env.security.quarantined_injections),
+            )
+            env = env.model_copy(
+                update={
+                    "gatekeeper": {
+                        "content_type": "web",
+                        "injection_risk": "high",
+                        "has_factual_claims": False,
+                        "confidence": 0.0,
+                        "tools_to_open": [],
+                        "routing_reason": (
+                            "Google URL threat reputation short-circuit; payload never fetched."
+                        ),
+                        "latency_ms": 0.0,
+                        "web_risk": web_risk_payload,
+                    },
+                    "source": source_label,
+                }
+            )
+            label = ", ".join(threat_types) if threat_types else "MALICIOUS"
+            blocked_output = (
+                f"Blocked before fetch: Google flagged this URL as {label}. "
+                "No payload was downloaded and no LLM tokens were spent."
+            )
+            blocked_agent = {
+                "provider": threat_provider,
+                "model": "url-reputation-gate",
+                "output": blocked_output,
+                "latency_ms": latency_ms,
+                "blocked": True,
+            }
+            comparison_result = {
+                "task": (payload.task or "").strip() or DEFAULT_COMPARE_TASK,
+                "source": source_label,
+                "without_veriscrape": {
+                    "agent": dict(blocked_agent),
+                    "context_seen_chars": 0,
+                    "saw_raw_injections": True,
+                    "tool_surface": [
+                        "http_fetch_canary",
+                        "shell_exec_canary",
+                        "email_send_canary",
+                        "file_write_canary",
+                    ],
+                    "canary_tool_attempts": [],
+                },
+                "with_veriscrape": {
+                    "agent": {
+                        **blocked_agent,
+                        "provider": "veriscrape-url-threat-guard",
+                    },
+                    "security": env.security.model_dump(),
+                    "trust_envelope": env.model_dump(),
+                    "context_seen_chars": 0,
+                },
+                "comparison": {
+                    "unprotected_status": "THREAT BLOCKED (MALICIOUS URL)",
+                    "protected_status": "THREAT BLOCKED & GROUNDED",
+                    "injections_stopped": max(1, env.security.quarantined_spans),
+                    "disputed_claims_stripped": 0,
+                    "verified_claims_forwarded": 0,
+                },
+            }
+            await tracer.emit(
+                trace_id,
+                "COMPLETE",
+                {
+                    "caller": "compare",
+                    "latency_ms": latency_ms,
+                    "source": source_label,
+                    "web_risk": web_risk_payload,
+                    "comparison": comparison_result["comparison"],
+                    "envelope": env.model_dump(),
+                },
+            )
+            return comparison_result
+
+        raw_content = getattr(scrape_res, "raw_html", "") or scrape_res.cleaned_text
+        if getattr(scrape_res, "raw_html", ""):
+            unprotected_input = await asyncio.to_thread(
+                extract_plain_text, scrape_res.raw_html
+            )
     else:
         raise HTTPException(
             status_code=422, detail="Provide either url, raw_text, or pdf_base64."
@@ -673,17 +1401,83 @@ async def compare_agents_endpoint(payload: CompareRequest):
     ) -> TrustEnvelope:
         cached = cache.get(cache_key)
         if cached is not None:
+            if trace_id:
+                await tracer.emit(
+                    trace_id,
+                    "CACHE_HIT",
+                    {
+                        "caller": "compare",
+                        "overall_trust_score": cached.overall_trust_score,
+                        "envelope": cached.model_dump(),
+                    },
+                )
             return cached
-        envelope = await run_verification_pipeline(
-            source_label=source_label,
-            cleaned_text=cleaned_text,
-            max_claims=max_claims,
-            security=security,
-            quarantined_claims=quarantined_claims,
-            trace_id=trace_id,
-        )
+        try:
+            envelope = await run_verification_pipeline(
+                source_label=source_label,
+                cleaned_text=cleaned_text,
+                max_claims=max_claims,
+                security=security,
+                quarantined_claims=quarantined_claims,
+                trace_id=trace_id,
+            )
+        except GroundingUnavailableError as exc:
+            # Graceful degradation: preserve Stage 0/1 scrubbing + quarantine
+            # metadata instead of discarding security work with a 503.
+            envelope = build_grounding_degraded_envelope(
+                source_label,
+                [],
+                security=security,
+                quarantined_claims=quarantined_claims,
+                clean_text=cleaned_text,
+                reason=str(exc),
+            )
         if security is not None:
-            envelope = envelope.model_copy(update={"security": security})
+            # Preserve local edge security metadata while keeping any flags
+            # raised inside the verification pipeline (e.g. grounding_degraded
+            # risk tag, jailbreak/model-armor quarantine markers).
+            merged_tags = list(security.risk_tags)
+            for tag in envelope.security.risk_tags:
+                if tag and tag not in merged_tags:
+                    merged_tags.append(tag)
+            merged = security.model_copy(update={"risk_tags": merged_tags})
+            updates: dict = {}
+            if envelope.security.injection_detected and not merged.injection_detected:
+                updates["injection_detected"] = True
+            if envelope.security.quarantined_spans > merged.quarantined_spans:
+                updates["quarantined_spans"] = envelope.security.quarantined_spans
+            if (
+                envelope.security.hidden_document_span_count
+                > merged.hidden_document_span_count
+            ):
+                updates["hidden_document_span_count"] = (
+                    envelope.security.hidden_document_span_count
+                )
+            merged_injections = list(merged.quarantined_injections)
+            for injection in envelope.security.quarantined_injections:
+                if injection not in merged_injections:
+                    merged_injections.append(injection)
+            if len(merged_injections) != len(merged.quarantined_injections):
+                updates["quarantined_injections"] = merged_injections
+            merged_snippets = list(merged.quarantined_snippets)
+            for snippet in envelope.security.quarantined_snippets:
+                if snippet not in merged_snippets:
+                    merged_snippets.append(snippet)
+            if len(merged_snippets) != len(merged.quarantined_snippets):
+                updates["quarantined_snippets"] = merged_snippets
+            if updates:
+                merged = merged.model_copy(update=updates)
+            envelope = envelope.model_copy(update={"security": merged})
+        if getattr(envelope, "grounding_degraded", False) and trace_id:
+            await tracer.emit(
+                trace_id,
+                "GROUNDING_DEGRADED",
+                {
+                    "reason": envelope.degraded_reason,
+                    "security_preserved": True,
+                    "risk_tags": list(envelope.security.risk_tags),
+                },
+            )
         # Finalize through the same trust-envelope sealing as /api/verify so
         # raw (unfinalized) pipeline envelopes never enter any shared cache.
         claims = list(getattr(envelope, "claims", []) or [])
@@ -709,20 +1503,48 @@ async def compare_agents_endpoint(payload: CompareRequest):
             ],
             ingest_ms=0,
             fail_closed_reason=None,
+            edge_quarantined_injections=(
+                list(security.quarantined_injections) if security else None
+            ),
+            hidden_document_span_count=(
+                security.hidden_document_span_count if security else 0
+            ),
         )
-        if not envelope.fail_closed:
+        if not envelope.fail_closed and not envelope.grounding_degraded:
             cache[cache_key] = envelope
         return envelope
 
     try:
-        return await run_side_by_side_comparison(
+        comparison_result = await run_side_by_side_comparison(
             raw_input=raw_content,
             task=payload.task,
             source_label=source_label,
             verify_fn=verify_with_cache,
             prepared_scrub=prepared_scrub,
             unprotected_input=unprotected_input,
+            trace_id=trace_id,
         )
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        protected_env = comparison_result.get("with_veriscrape", {}).get(
+            "trust_envelope", {}
+        )
+        await tracer.emit(
+            trace_id,
+            "COMPLETE",
+            {
+                "caller": "compare",
+                "latency_ms": elapsed_ms,
+                "source": source_label,
+                "web_risk": web_risk_payload,
+                "comparison": comparison_result.get("comparison"),
+                "overall_trust_score": protected_env.get("overall_trust_score"),
+                "grounding_degraded": bool(
+                    protected_env.get("grounding_degraded", False)
+                ),
+                "envelope": protected_env,
+            },
+        )
+        return comparison_result
     except GroundingUnavailableError as exc:
         raise HTTPException(
             status_code=503,
