@@ -260,7 +260,9 @@ async def call_downstream_agent(
 
         try:
             text = await pool.execute_with_failover(
-                _invoke, operation_name="arena_downstream_agent"
+                _invoke,
+                operation_name="arena_downstream_agent",
+                bucket="standard",
             )
             return {
                 "provider": "google-gemini",
@@ -510,6 +512,18 @@ async def run_side_by_side_comparison(
         protected_ctx["system"] = protected_system
         protected_ctx["user"] = protected_user
         agent_res = await call_downstream_agent(protected_system, protected_user)
+        if (
+            agent_res.get("provider") == "unavailable"
+            and not envelope.clean_agent_context.strip()
+            and not disputed_claims
+        ):
+            agent_res = {
+                **agent_res,
+                "output": (
+                    "Blocked by VeriScrape Firewall: adversarial injection or "
+                    "unverifiable content was stripped, leaving no verified claims to forward."
+                ),
+            }
         return security, envelope, agent_res
 
     # Fire Path A (Unprotected) and Path B (VeriScrape + Protected) at the same time.

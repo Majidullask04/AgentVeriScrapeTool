@@ -330,6 +330,16 @@ def _get_model() -> str:
     return get_gemini_model()
 
 
+def _get_grounding_model() -> str:
+    explicit = (os.getenv("GROUNDING_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    model = _get_model()
+    if model.startswith("gemini-3"):
+        return "gemini-2.5-flash"
+    return model
+
+
 def _extract_grounding_citations(
     response,
 ) -> tuple[list[str], list[SourceCitation]]:
@@ -658,6 +668,15 @@ async def _grounding_generate(
                 reason="JAILBREAK",
                 category="jailbreak",
             ) from exc
+        status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if status_code is None and hasattr(exc, "response"):
+            status_code = getattr(exc.response, "status_code", None)
+        logger.warning(
+            "Gemini Search Grounding failed: status=%s model=%s reason=%s",
+            status_code or type(exc).__name__,
+            model,
+            str(exc)[:240],
+        )
         if _is_grounding_unavailable_error(exc):
             raise GroundingUnavailableError(_grounding_quota_message(model)) from exc
         raise
@@ -1378,13 +1397,19 @@ async def run_verification_pipeline(
     except ValueError:
         timeout_ms = DEFAULT_TIMEOUT_MS
     model = _get_model()
+    grounding_model = _get_grounding_model()
     extracted_claims: list[str] = []
 
-    async def _run_with_client(fn: Callable[[genai.Client], Awaitable[Any]], op: str) -> Any:
+    async def _run_with_client(
+        fn: Callable[[genai.Client], Awaitable[Any]],
+        op: str,
+        *,
+        bucket: str = "standard",
+    ) -> Any:
         if use_custom_client or not pool.has_keys():
             return await fn(_get_client())
         return await pool.execute_with_failover(
-            fn, operation_name=op, timeout_ms=timeout_ms
+            fn, operation_name=op, bucket=bucket, timeout_ms=timeout_ms  # type: ignore[arg-type]
         )
 
     try:
@@ -1392,6 +1417,7 @@ async def run_verification_pipeline(
             await _run_with_client(
                 lambda c: extract_claims(c, model, cleaned_text, max_claims),
                 "extract_claims",
+                bucket="standard",
             )
             if cleaned_text.strip()
             else []
@@ -1425,9 +1451,10 @@ async def run_verification_pipeline(
                     try:
                         return await _run_with_client(
                             lambda c: verify_single_claim(
-                                c, model, idx + 1, claim_text, trace_id=trace_id
+                                c, grounding_model, idx + 1, claim_text, trace_id=trace_id
                             ),
                             f"verify_single_claim#{idx + 1}",
+                            bucket="grounding",
                         )
                     except GroundingUnavailableError:
                         raise
@@ -1507,9 +1534,10 @@ async def run_verification_pipeline(
         try:
             verified_claims = await _run_with_client(
                 lambda c: verify_claims_batched(
-                    c, model, raw_claims, trace_id=trace_id, goal=goal
+                    c, grounding_model, raw_claims, trace_id=trace_id, goal=goal
                 ),
                 "verify_claims_batched",
+                bucket="grounding",
             )
             return assemble_trust_envelope(
                 source_label,

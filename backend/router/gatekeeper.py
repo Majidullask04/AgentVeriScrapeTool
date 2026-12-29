@@ -511,7 +511,7 @@ async def _call_gemini(prompt: str) -> str:
 
     try:
         return await get_gemini_key_pool().execute_with_failover(
-            _invoke, operation_name="gatekeeper_route"
+            _invoke, operation_name="gatekeeper_route", bucket="standard"
         )
     except Exception as exc:
         if is_gemini_safety_block(exc):

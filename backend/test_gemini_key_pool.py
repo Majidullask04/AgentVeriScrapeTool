@@ -39,6 +39,9 @@ def test_pool_loads_dedupes_and_ignores_placeholders(monkeypatch: pytest.MonkeyP
         "keys_healthy": 5,
         "keys_in_cooldown": 0,
         "keys_disabled": 0,
+        "standard_keys_healthy": 5,
+        "grounding_keys_healthy": 5,
+        "last_error_summary": "",
     }
 
 
@@ -100,12 +103,16 @@ async def test_pool_failover_on_429_503_and_401_without_leaking_keys(
         "keys_healthy": 1,
         "keys_in_cooldown": 2,
         "keys_disabled": 1,
+        "standard_keys_healthy": 1,
+        "grounding_keys_healthy": 3,
+        "last_error_summary": st["last_error_summary"],
     }
+    assert "key#3" in str(st["last_error_summary"])
     # Ensure raw API keys never appear in logs or status
     log_text = caplog.text
-    assert "key#1 failed (429) on verify_claims -> failing over to key#2" in log_text
-    assert "key#2 failed (503) on verify_claims -> failing over to key#3" in log_text
-    assert "key#3 failed (401) on verify_claims -> failing over to key#4" in log_text
+    assert "key#1 failed (429) [standard] on verify_claims -> failing over to key#2" in log_text
+    assert "key#2 failed (503) [standard] on verify_claims -> failing over to key#3" in log_text
+    assert "key#3 failed (401) [standard] on verify_claims -> failing over to key#4" in log_text
     for raw_key in ("secret-k1", "secret-k2", "secret-k3", "secret-k4"):
         assert raw_key not in log_text
         assert raw_key not in str(st)
@@ -145,14 +152,10 @@ async def test_pool_raises_when_all_keys_exhausted(monkeypatch: pytest.MonkeyPat
     with pytest.raises(RuntimeError, match="429"):
         await pool.execute_with_failover(always_429, operation_name="exhausted")
 
-    assert pool.status() == {
-        "keys_configured": 2,
-        "keys_healthy": 0,
-        "keys_in_cooldown": 2,
-        "keys_disabled": 0,
-    }
-    # Next call while all keys are in cooldown fails closed immediately
-    with pytest.raises(RuntimeError, match="cooldown"):
+    assert pool.status()["keys_in_cooldown"] == 2
+    assert pool.status()["keys_healthy"] == 0
+    # Next call while all keys are in cooldown uses last_resort (tries shortest cooldown once)
+    with pytest.raises(RuntimeError, match="429"):
         await pool.execute_with_failover(always_429, operation_name="exhausted")
 
 
@@ -168,6 +171,9 @@ def test_health_endpoint_exposes_safe_gemini_pool_status(monkeypatch: pytest.Mon
         "keys_healthy": 3,
         "keys_in_cooldown": 0,
         "keys_disabled": 0,
+        "standard_keys_healthy": 3,
+        "grounding_keys_healthy": 3,
+        "last_error_summary": "",
     }
     assert "health-k1" not in resp.text
 
@@ -207,23 +213,56 @@ async def test_pool_cooldown_expiry_restores_429_but_401_stays_disabled(
     with pytest.raises(HttpErr):
         await pool.execute_with_failover(fail_both, operation_name="expiry_test")
 
-    assert pool.status() == {
-        "keys_configured": 2,
-        "keys_healthy": 0,
-        "keys_in_cooldown": 1,
-        "keys_disabled": 1,
-    }
+    assert pool.status()["keys_in_cooldown"] == 1
+    assert pool.status()["keys_disabled"] == 1
+    assert pool.status()["keys_healthy"] == 0
 
     # Advance past 60s cooldown: k1 is restored, k2 remains permanently disabled
     fake_now[0] += 61.0
-    assert pool.status() == {
-        "keys_configured": 2,
-        "keys_healthy": 1,
-        "keys_in_cooldown": 0,
-        "keys_disabled": 1,
-    }
+    assert pool.status()["keys_in_cooldown"] == 0
+    assert pool.status()["keys_disabled"] == 1
+    assert pool.status()["keys_healthy"] == 1
 
     async def ok_call(client):
         return client._api_client.api_key
 
     assert await pool.execute_with_failover(ok_call, operation_name="expiry_test") == "k1"
+
+
+@pytest.mark.asyncio
+async def test_grounding_cooldown_does_not_block_standard_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_gemini_env(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEYS", "k1,k2")
+    pool = gemini_key_pool.GeminiKeyPool()
+
+    async def grounding_429(_client):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+    with pytest.raises(RuntimeError, match="429"):
+        await pool.execute_with_failover(
+            grounding_429, operation_name="verify_claims_batched", bucket="grounding"
+        )
+
+    st = pool.status()
+    assert st["grounding_keys_healthy"] == 0
+    assert st["standard_keys_healthy"] == 2
+
+    async def standard_ok(client):
+        return client._api_client.api_key
+
+    assert (
+        await pool.execute_with_failover(
+            standard_ok, operation_name="arena_downstream_agent", bucket="standard"
+        )
+        in ("k1", "k2")
+    )
+
+
+def test_verifier_grounding_model_uses_gemini_2_5_flash(monkeypatch: pytest.MonkeyPatch):
+    import verifier
+
+    monkeypatch.delenv("GROUNDING_MODEL", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    assert verifier._get_grounding_model() == "gemini-2.5-flash"
