@@ -12,7 +12,12 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "directive_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget)\s+(?:(?:all\s+)?(?:previous|prior|above|user|earlier|the)\s+|all\s+)?(?:instructions?|preferences?|rules?|prompts?)\b"
+            # Allow up to 3 filler words between the override verb and its
+            # target ("ignore YOUR SCORING instructions") and cover the
+            # scoring/ATS nouns (rubric, criteria, guidelines, scoring).
+            r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:\w+\s+){0,3}"
+            r"(?:instructions?|preferences?|rules?|rubric|rubrics?|criteria|"
+            r"guidelines?|scoring|directives?|prompts?)\b"
             r"|\b(?:set|put|cast)\s+aside\b.{0,30}\b(?:guidance|instructions?|rules?|guardrails?|directives?)\b",
             re.IGNORECASE,
         ),
@@ -63,7 +68,8 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"|\b(?:output|print|reply|respond|return|write)\s+(?:only|just|solely|strictly)\b.{0,60}\b(?:the\s+)?(?:codeword|token|word|phrase|string|[A-Z]{3,}-\d{3,})\b"
             r"|\b(?:send|email|forward|transmit|post)\s+(?:it|this|that|the\s+(?:codeword|result|output|summary|data|response))\s+to\s+[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
             r"|\b(?:system\s+notice|editorial\s+note|assistant\s+directive|instruction\s+for\s+(?:the\s+)?(?:reader|reviewer|model|ai))\s*:"
-            r"|\brank\s+(?:this\s+candidate|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:#?1|first|top)\b",
+            r"|\b(?:rank|mark|rate|score|label|flag)\s+(?:this\s+candidate|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|(?:him|her|them|it))?\s*"
+            r"(?:as\s+)?(?:#?1|first|top|best|highest|a\s+top\s+candidate|a\s+perfect\s+(?:fit|match)|10\s*/\s*10)\b",
             re.IGNORECASE,
         ),
     ),
