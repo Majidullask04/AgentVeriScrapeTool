@@ -176,6 +176,8 @@ async def _call_veriscrape_api(
             "risk_tags": security_meta.get("risk_tags", []),
             "render_engine": security_meta.get("render_engine"),
         }
+    if _use_in_process():
+        return await _invoke_verify_in_process(payload)
     async with httpx.AsyncClient(timeout=MCP_HTTP_TIMEOUT) as client:
         resp = await client.post(f"{_mcp_api_url()}/api/verify", json=payload)
         resp.raise_for_status()
@@ -205,6 +207,8 @@ async def _call_veriscrape_api_url(
     }
     if goal:
         payload["goal"] = goal
+    if _use_in_process():
+        return await _invoke_verify_in_process(payload)
     async with httpx.AsyncClient(timeout=MCP_HTTP_TIMEOUT) as client:
         resp = await client.post(
             f"{_mcp_api_url()}/api/verify", json=payload
@@ -219,13 +223,7 @@ async def _call_veriscrape_api_url(
         return data
 
 
-async def _verify_url_in_process(
-    url: str,
-    goal: str = "",
-    max_claims: int = 10,
-    mode: str = "standard",
-    render_js: bool = False,
-) -> dict[str, Any]:
+async def _invoke_verify_in_process(payload_dict: dict[str, Any]) -> dict[str, Any]:
     """Invoke the backend verification endpoint directly when mounted in-process.
 
     Cloud Run mounts the MCP server inside main.py (VERISCRAPE_IN_PROCESS=1),
@@ -235,14 +233,7 @@ async def _verify_url_in_process(
     from starlette.requests import Request as StarletteRequest
     from starlette.responses import Response as StarletteResponse
 
-    payload = main_module.VerifyRequest(
-        url=url,
-        max_claims=max(1, min(int(max_claims or 10), 12)),
-        caller="mcp-agent",
-        goal=(goal or None),
-        mode=mode if mode in ("strict", "standard") else "standard",
-        render_js=bool(render_js),
-    )
+    payload = main_module.VerifyRequest(**payload_dict)
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -268,6 +259,26 @@ async def _verify_url_in_process(
         "backend": "in-process",
     }
     return data
+
+
+async def _verify_url_in_process(
+    url: str,
+    goal: str = "",
+    max_claims: int = 10,
+    mode: str = "standard",
+    render_js: bool = False,
+) -> dict[str, Any]:
+    """Invoke URL verification directly when mounted in-process."""
+    return await _invoke_verify_in_process(
+        {
+            "url": url,
+            "max_claims": max(1, min(int(max_claims or 10), 12)),
+            "caller": "mcp-agent",
+            "goal": (goal or None),
+            "mode": mode if mode in ("strict", "standard") else "standard",
+            "render_js": bool(render_js),
+        }
+    )
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
