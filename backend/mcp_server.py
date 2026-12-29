@@ -110,10 +110,13 @@ def _local_edge_scrub(
     cleaned = result.scrubbed_text
     security = result.security
 
-    pii_redacted = 0
+    pii_redacted = max(
+        _safe_int(getattr(security, "pii_redacted_count", 0)),
+        cleaned.count("[REDACTED_EMAIL]")
+        + cleaned.count("[REDACTED_PHONE]")
+        + cleaned.count("[REDACTED_SECRET]"),
+    )
     if redact_pii:
-        # Count redactions performed by gatekeeper / ensure any remaining emails are redacted
-        pii_redacted = cleaned.count("[REDACTED_EMAIL]") + cleaned.count("[REDACTED_PHONE]")
         extra_emails = EMAIL_REGEX.findall(cleaned)
         if extra_emails:
             pii_redacted += len(extra_emails)
@@ -464,7 +467,10 @@ def _sanitize_security_for_mcp(
         or hidden > 0,
         "quarantined_spans": spans,
         "quarantined_count": spans,
-        "quarantined_injections_redacted": injection_list_count,
+        "quarantined_injections_redacted": max(
+            injection_list_count,
+            _safe_int(extra.get("quarantined_injections_redacted")),
+        ),
         "pii_redacted_count": max(
             _safe_int(sec.get("pii_redacted_count")),
             _safe_int(extra.get("pii_redacted_count")),
@@ -521,6 +527,10 @@ def _sanitize_envelope_for_mcp(
             "quarantined_spans": max(
                 len(env_injections) if isinstance(env_injections, list) else 0,
                 _safe_int(local.get("quarantined_spans")),
+                structured_count,
+            ),
+            "quarantined_injections_redacted": max(
+                len(env_injections) if isinstance(env_injections, list) else 0,
                 structured_count,
             ),
             "hidden_document_span_count": max(
@@ -631,6 +641,10 @@ def _formatted_mcp_result(
             "quarantined_count": max(
                 _safe_int(sanitized_security.get("quarantined_spans")),
                 _safe_int(env_security.get("quarantined_spans")),
+            ),
+            "quarantined_injections_redacted": max(
+                _safe_int(sanitized_security.get("quarantined_injections_redacted")),
+                _safe_int(env_security.get("quarantined_injections_redacted")),
             ),
             "hidden_document_span_count": max(
                 _safe_int(sanitized_security.get("hidden_document_span_count")),

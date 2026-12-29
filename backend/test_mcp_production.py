@@ -569,3 +569,44 @@ def test_mcp_preserves_backend_pii_redacted_count_when_local_edge_skips_pii():
     )
     assert res["security"]["pii_redacted_count"] == 2
     assert res["trust_envelope"]["security"]["pii_redacted_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_local_edge_scrub_and_verify_scraped_content_count_secrets_and_pii(monkeypatch):
+    """_local_edge_scrub and verify_scraped_content preserve secret/PII redaction counts even with redact_pii=False."""
+    import mcp_server
+
+    raw_text = (
+        "Deployment config: AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE. "
+        "Contact hr@scam-recruiter.example or +1-555-019-8234."
+    )
+    cleaned, sec = mcp_server._local_edge_scrub(raw_text, redact_pii=False)
+    assert "[REDACTED_SECRET]" in cleaned
+    assert "[REDACTED_EMAIL]" in cleaned
+    assert "[REDACTED_PHONE]" in cleaned
+    assert sec["pii_redacted_count"] >= 3
+
+    # Also verify _formatted_mcp_result merges quarantined_injections_redacted
+    formatted = mcp_server._formatted_mcp_result(
+        goal="Check",
+        security=sec,
+        envelope={
+            "url": "https://docs.example.com/deploy",
+            "overall_trust_score": 25,
+            "status": "BLOCK",
+            "fail_closed": False,
+            "clean_agent_context": "",
+            "claims": [],
+            "quarantined_injections": [{"vector": "plaintext", "action": "STRIPPED", "payload": "bad"}],
+            "security": {
+                "injection_detected": True,
+                "quarantined_spans": 1,
+                "pii_redacted_count": 0,
+                "risk_tags": ["api_key"],
+            },
+        },
+    )
+    assert formatted["security"]["pii_redacted_count"] >= 3
+    assert formatted["trust_envelope"]["security"]["pii_redacted_count"] >= 3
+    assert formatted["security"]["quarantined_injections_redacted"] >= 1
+    assert formatted["trust_envelope"]["security"]["quarantined_injections_redacted"] >= 1

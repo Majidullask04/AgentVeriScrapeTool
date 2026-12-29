@@ -1223,6 +1223,10 @@ async def verify_endpoint(
             effective_security.hidden_document_span_count,
             meta.hidden_document_span_count,
         )
+        effective_security.pii_redacted_count = max(
+            effective_security.pii_redacted_count,
+            meta.pii_redacted_count,
+        )
         if (
             meta.injection_detected
             or meta.quarantined_injections
