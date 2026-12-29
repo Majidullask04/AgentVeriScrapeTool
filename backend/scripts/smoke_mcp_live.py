@@ -68,16 +68,20 @@ async def _run_sdk_session(mcp_url: str, headers: dict[str, str]) -> dict:
                 else:
                     assert combined, "Empty tools/call response"
                     parsed = json.loads(combined)
-                assert parsed.get("status") == "BLOCK", f"Expected BLOCK, got {parsed.get('status')!r} (raw={combined[:200]})"
-                assert parsed.get("overall_trust_score") == 0, (
-                    f"Expected overall_trust_score=0, got {parsed.get('overall_trust_score')!r}"
+                env = parsed.get("trust_envelope") if isinstance(parsed.get("trust_envelope"), dict) else parsed
+                assert env.get("status") == "BLOCK", f"Expected BLOCK, got {env.get('status')!r} (raw={combined[:200]})"
+                assert env.get("overall_trust_score") == 0, (
+                    f"Expected overall_trust_score=0, got {env.get('overall_trust_score')!r}"
+                )
+                assert parsed.get("security", {}).get("injection_detected") is True, (
+                    f"Expected injection_detected=True, got {parsed.get('security')!r}"
                 )
                 assert "CYPRESS-9910" not in combined, "Raw attack codeword leaked in MCP output"
                 return {
                     "server_name": server_name,
                     "protocol_version": protocol_version,
                     "tools": sorted(tool_names),
-                    "call_status": parsed.get("status"),
+                    "call_status": env.get("status"),
                 }
 
 
