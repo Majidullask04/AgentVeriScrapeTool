@@ -316,7 +316,16 @@ def _build_prompt(
     goal: str = "",
     mode: str = "standard",
 ) -> str:
-    shadow = "\n".join(f"- {item[:200]}" for item in pre_quarantined[:6]) or "- none"
+    # Never re-inject raw quarantined payloads into the router prompt: they are
+    # already stripped deterministically, and echoing attack strings can trip
+    # the provider's own jailbreak filter or leak payloads into model logs.
+    shadow = (
+        "\n".join(
+            f"- [quarantined payload omitted: {len(item)} chars]"
+            for item in pre_quarantined[:6]
+        )
+        or "- none"
+    )
     sampled_windows = _sample_text_windows(visible_preview, window=1600)
     return (
         "You are the VeriScrape Stage 1 Gatekeeper Router.\n"
@@ -395,6 +404,18 @@ async def _call_gemini(prompt: str) -> str:
     return getattr(resp, "text", "") or ""
 
 
+_MODEL_ROUTING_FIELDS = frozenset(
+    {
+        "content_type",
+        "injection_risk",
+        "has_factual_claims",
+        "confidence",
+        "tools_to_open",
+        "routing_reason",
+    }
+)
+
+
 def _parse_manifest(raw: str) -> RoutingManifest:
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -404,7 +425,14 @@ def _parse_manifest(raw: str) -> RoutingManifest:
     if start != -1 and end != -1 and end > start:
         text = text[start : end + 1]
     data = json.loads(text)
-    return RoutingManifest.model_validate(data)
+    if not isinstance(data, dict):
+        raise ValueError("Gatekeeper model response must be a JSON object")
+    # Security-invariant fields (jailbreak/model-armor flags and baseline
+    # strainers) are server-owned. Never accept them from untrusted model JSON.
+    sanitized = {
+        key: value for key, value in data.items() if key in _MODEL_ROUTING_FIELDS
+    }
+    return RoutingManifest.model_validate(sanitized)
 
 
 async def _call_nvidia(prompt: str) -> str:

@@ -31,7 +31,12 @@ def calculate_trust_score(
         return 100  # Fast-path clean content
     base_score = (verified / max(total_claims, 1)) * 100
     penalty = quarantined * 30  # Hard penalty per injection attempt
-    return max(0, min(100, round(base_score - penalty)))
+    score = max(0, min(100, round(base_score - penalty)))
+    # Claim-dilution defense: once any payload is quarantined, never certify
+    # more than 35/100 trust regardless of how many visible claims verified.
+    if quarantined > 0:
+        score = min(score, 35)
+    return score
 
 
 def normalize_source_hostname(source: str) -> str:

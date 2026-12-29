@@ -14,6 +14,7 @@ class SecurityMeta(BaseModel):
     quarantined_injections: list[str] = Field(default_factory=list)
     hidden_document_span_count: int = 0
     risk_tags: list[str] = Field(default_factory=list)
+    render_engine: Optional[str] = None
 
 
 class VerifyRequest(BaseModel):
@@ -51,13 +52,30 @@ class VerifyRequest(BaseModel):
         description="Verification strictness mode.",
     )
     security_meta: Optional[SecurityMeta] = Field(default=None)
+    render_js: bool = Field(
+        default=False,
+        description="Opt-in Tier 2 Blood Browser JS rendering for URL inputs.",
+    )
 
     @model_validator(mode="after")
     def validate_source(self) -> "VerifyRequest":
         has_url = self.url is not None
         has_text = bool(self.raw_text and self.raw_text.strip())
         has_pdf = bool(self.pdf_base64 and self.pdf_base64.strip())
-        if not has_url and not has_text and not has_pdf:
+        # Edge-scrubbed pure-injection payloads can have all visible content
+        # stripped to "". Accept them when local security metadata proves an
+        # injection/hidden span was quarantined so /api/verify returns 200
+        # BLOCK instead of crashing with a 422 schema error.
+        meta = self.security_meta
+        has_edge_quarantine = bool(
+            meta is not None
+            and (
+                meta.injection_detected
+                or bool(meta.quarantined_injections)
+                or meta.hidden_document_span_count > 0
+            )
+        )
+        if not has_url and not has_text and not has_pdf and not has_edge_quarantine:
             raise ValueError("Provide either 'url', 'raw_text', or 'pdf_base64'.")
         return self
 
@@ -122,11 +140,13 @@ class TraceStep(BaseModel):
 class SecurityMetadata(BaseModel):
     injection_detected: bool = False
     quarantined_spans: int = 0
+    pii_redacted_count: int = 0
     scrubbed_by: str = "deterministic"
     risk_tags: list[str] = Field(default_factory=list)
     quarantined_snippets: list[str] = Field(default_factory=list)
     quarantined_injections: list[str] = Field(default_factory=list)
     hidden_document_span_count: int = 0
+    render_engine: Optional[str] = None
 
 
 class TrustEnvelope(BaseModel):
@@ -155,3 +175,4 @@ class TrustEnvelope(BaseModel):
     grounding_degraded: bool = False
     degraded_reason: Optional[str] = None
     security_meta: Optional[dict] = None
+    render_engine: Optional[str] = None

@@ -20,6 +20,8 @@ export interface SecurityMetadata {
   quarantined_snippets: string[];
   quarantined_injections?: string[];
   hidden_document_span_count?: number;
+  pii_redacted_count?: number;
+  render_engine?: string | null;
 }
 
 export interface VerifiedClaim {
@@ -80,6 +82,10 @@ export interface TrustEnvelope {
   dropped_items?: DroppedItem[];
   trace_steps?: TraceStep[];
   gatekeeper_notice?: string | null;
+  grounding_degraded?: boolean;
+  degraded_reason?: string | null;
+  security_meta?: Record<string, unknown> | null;
+  render_engine?: string | null;
 }
 
 export interface VerifyResponseMeta {
@@ -102,6 +108,7 @@ export interface CompareAgentResult {
   output: string;
   latency_ms: number;
   fallback_reason?: string;
+  blocked?: boolean;
 }
 
 export interface CompareSecurity {
@@ -129,6 +136,8 @@ export interface AgentComparisonResult {
     agent: CompareAgentResult;
     context_seen_chars: number;
     saw_raw_injections: boolean;
+    tool_surface?: string[];
+    canary_tool_attempts?: Array<Record<string, unknown>>;
   };
   with_veriscrape: {
     agent: CompareAgentResult;

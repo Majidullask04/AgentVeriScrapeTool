@@ -260,6 +260,9 @@ def is_gemini_safety_block(obj: Any) -> bool:
         reason_name = _enum_name(block_reason)
         if reason_name and reason_name not in {
             "BLOCK_REASON_UNSPECIFIED",
+            "BLOCKED_REASON_UNSPECIFIED",
+            "HARM_BLOCK_REASON_UNSPECIFIED",
+            "FINISH_REASON_UNSPECIFIED",
             "NONE",
             "UNSPECIFIED",
         }:
@@ -274,7 +277,13 @@ def is_gemini_safety_block(obj: Any) -> bool:
             if finish_reason and "JAILBREAK" in finish_reason:
                 return True
 
-    # Exceptions / API errors.
+    # SDK response objects contain schema/field names (e.g. a parsed model
+    # with a ``jailbreak_blocked`` boolean) in their repr; never scan their
+    # full text or benign responses will be misclassified as safety blocks.
+    if hasattr(obj, "candidates") or hasattr(obj, "prompt_feedback"):
+        return False
+
+    # Exceptions / API error dicts / raw error strings.
     text = ""
     try:
         text = str(obj).upper()

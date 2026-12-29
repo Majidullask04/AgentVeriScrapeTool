@@ -5,9 +5,14 @@ import { useEffect, useRef, useState } from "react";
 export type TraceStage =
   | "REQUEST_START"
   | "CACHE_HIT"
+  | "WEB_RISK"
   | "stage_gatekeeper"
+  | "MODEL_ARMOR"
+  | "GEMINI_JAILBREAK"
+  | "SECURITY_FILTER_BLOCK"
   | "CLAIMS_EXTRACTED"
   | "CLAIM_VERIFIED"
+  | "GROUNDING_DEGRADED"
   | "COMPLETE";
 
 export interface TraceEvent {
@@ -18,9 +23,12 @@ export interface TraceEvent {
 }
 
 const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-export function useLiveTrace(onEvent?: (evt: TraceEvent) => void) {
+export function useLiveTrace(
+  onEvent?: (evt: TraceEvent) => void,
+  runId?: string | null
+) {
   const [events, setEvents] = useState<TraceEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const onEventRef = useRef(onEvent);
@@ -30,7 +38,13 @@ export function useLiveTrace(onEvent?: (evt: TraceEvent) => void) {
   }, [onEvent]);
 
   useEffect(() => {
-    const es = new EventSource(`${API_BASE}/api/stream`);
+    const normalizedRunId = (runId ?? "").trim();
+    const query = normalizedRunId
+      ? `?run_id=${encodeURIComponent(normalizedRunId)}`
+      : "";
+    const es = new EventSource(`${API_BASE}/api/stream${query}`);
+    setEvents([]);
+    setConnected(false);
 
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false);
@@ -45,7 +59,7 @@ export function useLiveTrace(onEvent?: (evt: TraceEvent) => void) {
     };
 
     return () => es.close();
-  }, []);
+  }, [runId]);
 
   return { events, connected };
 }

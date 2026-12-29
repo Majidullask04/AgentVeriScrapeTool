@@ -7,7 +7,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup, Comment
 
-from gatekeeper import is_suspicious_text
+from gatekeeper import _redact_pii, is_suspicious_text
 from strainers import StrainerResult, register_stage1
 
 SUSPICIOUS_RE = re.compile(
@@ -54,7 +54,7 @@ def _suspicious(text: str) -> bool:
 
 
 def _clean_payload(text: str, limit: int = 300) -> str:
-    return re.sub(r"\s+", " ", text or "").strip()[:limit]
+    return _redact_pii(re.sub(r"\s+", " ", text or "").strip()[:limit])
 
 
 def scan_injection_shield(

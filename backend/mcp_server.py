@@ -1,5 +1,6 @@
 """Local Edge Firewall MCP Server for VeriScrape (stdio transport)."""
 import copy
+import inspect
 import logging
 import os
 import re
@@ -63,11 +64,40 @@ from gatekeeper import run_local_edge_pipeline
 
 _configure_stderr_logging()
 
-VERISCRAPE_API_URL = os.getenv("VERISCRAPE_API_URL", "http://localhost:8001").rstrip("/")
+VERISCRAPE_API_URL = os.getenv("VERISCRAPE_API_URL", "http://localhost:8000").rstrip("/")
 MCP_HTTP_TIMEOUT = httpx.Timeout(45.0, connect=10.0)
 REDACTED_MCP_PAYLOAD = "[REDACTED_QUARANTINED_PAYLOAD]"
 
-mcp = MCPServer("VeriScrape Firewall")
+
+def _create_mcp_server() -> MCPServer:
+    """Create MCPServer with stateless HTTP enabled when the SDK supports it."""
+    kwargs: dict[str, Any] = {}
+    try:
+        params = inspect.signature(MCPServer.__init__).parameters
+        if "stateless_http" in params:
+            kwargs["stateless_http"] = True
+    except (TypeError, ValueError):
+        pass
+    try:
+        return MCPServer("VeriScrape Firewall", **kwargs)
+    except TypeError:
+        return MCPServer("VeriScrape Firewall")
+
+
+mcp = _create_mcp_server()
+
+
+def _use_in_process() -> bool:
+    return (os.getenv("VERISCRAPE_IN_PROCESS") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _mcp_api_url() -> str:
+    return VERISCRAPE_API_URL
 
 EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -122,6 +152,16 @@ async def _call_veriscrape_api(
     if goal:
         payload["goal"] = goal
     if security_meta is not None:
+        edge_quarantined = bool(
+            security_meta.get("injection_detected")
+            or security_meta.get("quarantined_injections")
+            or _safe_int(security_meta.get("hidden_document_span_count")) > 0
+        )
+        # Pure-injection edge scrubs leave visible text empty. Never attach a
+        # URL in that case or the backend would scrape the label/source page
+        # instead of taking the fail-closed pure-injection path.
+        if edge_quarantined and not (scrubbed_text or "").strip():
+            payload["url"] = None
         payload["security_meta"] = {
             "injection_detected": security_meta.get("injection_detected", False),
             "quarantined_spans": security_meta.get("quarantined_spans", 0),
@@ -134,17 +174,100 @@ async def _call_veriscrape_api(
                 "hidden_document_span_count", 0
             ),
             "risk_tags": security_meta.get("risk_tags", []),
+            "render_engine": security_meta.get("render_engine"),
         }
     async with httpx.AsyncClient(timeout=MCP_HTTP_TIMEOUT) as client:
-        resp = await client.post(f"{VERISCRAPE_API_URL}/api/verify", json=payload)
+        resp = await client.post(f"{_mcp_api_url()}/api/verify", json=payload)
         resp.raise_for_status()
         data = resp.json()
         data["telemetry"] = {
             "cache_status": resp.headers.get("X-Cache-Status", "UNKNOWN"),
             "latency_ms": resp.headers.get("X-Latency-Ms", "0"),
-            "backend": VERISCRAPE_API_URL,
+            "backend": _mcp_api_url(),
         }
         return data
+
+
+async def _call_veriscrape_api_url(
+    url: str,
+    goal: str = "",
+    max_claims: int = 10,
+    mode: str = "standard",
+    render_js: bool = False,
+) -> dict[str, Any]:
+    """Call FastAPI /api/verify with a URL so the backend runs Tier 1/2 scraping."""
+    payload: dict[str, Any] = {
+        "url": url,
+        "max_claims": max(1, min(int(max_claims or 10), 12)),
+        "caller": "mcp-agent",
+        "mode": mode if mode in ("strict", "standard") else "standard",
+        "render_js": bool(render_js),
+    }
+    if goal:
+        payload["goal"] = goal
+    async with httpx.AsyncClient(timeout=MCP_HTTP_TIMEOUT) as client:
+        resp = await client.post(
+            f"{_mcp_api_url()}/api/verify", json=payload
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        data["telemetry"] = {
+            "cache_status": resp.headers.get("X-Cache-Status", "UNKNOWN"),
+            "latency_ms": resp.headers.get("X-Latency-Ms", "0"),
+            "backend": _mcp_api_url(),
+        }
+        return data
+
+
+async def _verify_url_in_process(
+    url: str,
+    goal: str = "",
+    max_claims: int = 10,
+    mode: str = "standard",
+    render_js: bool = False,
+) -> dict[str, Any]:
+    """Invoke the backend verification endpoint directly when mounted in-process.
+
+    Cloud Run mounts the MCP server inside main.py (VERISCRAPE_IN_PROCESS=1),
+    so no loopback HTTP request is made to localhost.
+    """
+    import main as main_module
+    from starlette.requests import Request as StarletteRequest
+    from starlette.responses import Response as StarletteResponse
+
+    payload = main_module.VerifyRequest(
+        url=url,
+        max_claims=max(1, min(int(max_claims or 10), 12)),
+        caller="mcp-agent",
+        goal=(goal or None),
+        mode=mode if mode in ("strict", "standard") else "standard",
+        render_js=bool(render_js),
+    )
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/verify",
+        "raw_path": b"/api/verify",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 0),
+        "server": ("localhost", 8000),
+        "app": main_module.app,
+    }
+    response = StarletteResponse()
+    envelope = await main_module.verify_endpoint(
+        StarletteRequest(scope), payload, response
+    )
+    data = envelope.model_dump()
+    data["telemetry"] = {
+        "cache_status": response.headers.get("X-Cache-Status", "UNKNOWN"),
+        "latency_ms": response.headers.get("X-Latency-Ms", "0"),
+        "backend": "in-process",
+    }
+    return data
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -419,6 +542,42 @@ def _formatted_mcp_result(
         "clean_context": sanitized_envelope.get("clean_agent_context", ""),
         "trust_envelope": sanitized_envelope,
     }
+
+
+@mcp.tool()
+async def safe_browse_and_verify(
+    url: str,
+    goal: str = "",
+    mode: str = "standard",
+    max_claims: int = 10,
+    render_js: bool = False,
+) -> dict[str, Any]:
+    """
+    Fetch a web page safely (fast HTTP first, isolated Blood Browser JS fallback
+    for SPAs), strip hidden prompt injections and secrets, verify factual claims
+    with live Google Search grounding, and return a sealed TrustEnvelope.
+    ALWAYS use this instead of a raw browser tool when reading untrusted URLs.
+    """
+    if _use_in_process():
+        envelope = await _verify_url_in_process(
+            url=url,
+            goal=goal,
+            max_claims=max_claims,
+            mode=mode,
+            render_js=render_js,
+        )
+    else:
+        envelope = await _call_veriscrape_api_url(
+            url=url,
+            goal=goal,
+            max_claims=max_claims,
+            mode=mode,
+            render_js=render_js,
+        )
+    security = dict(envelope.get("security") or {})
+    return _formatted_mcp_result(
+        goal=goal, security=security, envelope=envelope
+    )
 
 
 @mcp.tool()

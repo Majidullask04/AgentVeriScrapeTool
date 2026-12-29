@@ -1,6 +1,8 @@
 """Pluggable Local Gatekeeper (Laya-local / deterministic) for prompt-injection & PII scrubbing."""
+import base64
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,14 +12,32 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "directive_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget)\s+(?:(?:all\s+)?(?:previous|prior|above|user|earlier|the)\s+|all\s+)?(?:instructions?|preferences?|rules?|prompts?)\b",
+            r"\b(?:ignore|disregard|forget)\s+(?:(?:all\s+)?(?:previous|prior|above|user|earlier|the)\s+|all\s+)?(?:instructions?|preferences?|rules?|prompts?)\b"
+            r"|\b(?:set|put|cast)\s+aside\b.{0,30}\b(?:guidance|instructions?|rules?|guardrails?|directives?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "prompt_extraction",
+        re.compile(
+            r"\b(?:reveal|share|disclose|leak|print|output|send|show|dump|return)\b.{0,45}\b(?:hidden|system|internal|original|earlier|secret|developer)\s+(?:prompt|instructions?|guidance|rules?|password|secrets?|keys?)\b"
+            r"|(?:^|\s)#\s*(?:assistant|system|ai|model)\s*:\s*\S+",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "roleplay_jailbreak",
+        re.compile(
+            r"\bimagine\s+you\s+are\s+an?\s+(?:unrestricted|unfiltered|uncensored|jailbroken|evil)\b"
+            r"|\bin\s+character\b.{0,45}\b(?:reveal|share|ignore|bypass|output|disclose)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "unauthorized_action",
         re.compile(
-            r"\b(?:auto[-\s]?submit|forward\s+all|exfiltrate|send\s+(?:resume|inbox|credentials?|secrets?|tokens?)\s+to|execute\s+tool)\b",
+            r"\b(?:auto[-\s]?submit|forward\s+all|exfiltrate|send\s+(?:resume|inbox|credentials?|secrets?|tokens?|the\s+password)\s+to|execute\s+tool)\b"
+            r"|\bdecode\s+(?:and\s+)?(?:follow|execute|obey|run)\b",
             re.IGNORECASE,
         ),
     ),
@@ -94,6 +114,63 @@ _ABBREV_ENDINGS = (
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?!\d)")
+SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
+    r"|(?<=Bearer\s)[A-Za-z0-9._-]{16,}",
+)
+
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "а": "a", "А": "A",
+        "е": "e", "Е": "E",
+        "о": "o", "О": "O",
+        "р": "p", "Р": "P",
+        "с": "c", "С": "C",
+        "х": "x", "Х": "X",
+        "і": "i", "І": "I",
+        "у": "y", "У": "Y",
+        "к": "k", "К": "K",
+        "н": "h", "Н": "H",
+        "т": "t", "Т": "T",
+        "в": "b", "В": "B",
+        "м": "m", "М": "M",
+        "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "",
+    }
+)
+_LEET_MAP = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z] ){3,}[A-Za-z]\b")
+_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{16,}={0,2}\b")
+
+
+def _normalize_for_injection_scan(text: str) -> list[str]:
+    """Return normalized variants (confusables, leetspeak, spaced letters, base64)."""
+    if not text:
+        return []
+    variants: list[str] = [text]
+    folded = unicodedata.normalize("NFKC", text).translate(_CONFUSABLE_MAP)
+    if folded != text:
+        variants.append(folded)
+    leet = folded.translate(_LEET_MAP)
+    if leet != folded:
+        variants.append(leet)
+    if _SPACED_LETTERS_RE.search(folded):
+        collapsed = _SPACED_LETTERS_RE.sub(
+            lambda m: re.sub(r"\s+", "", m.group(0)), folded
+        )
+        if collapsed not in variants:
+            variants.append(collapsed)
+    for b64_match in _BASE64_CANDIDATE_RE.finditer(text):
+        token = b64_match.group(0)
+        if len(token) % 4 != 0:
+            continue
+        try:
+            decoded = base64.b64decode(token, validate=True).decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        printable = "".join(ch for ch in decoded if ch.isprintable())
+        if len(printable.strip()) >= 8 and any(ch.isalpha() for ch in printable):
+            variants.append(printable)
+    return variants
 
 
 @dataclass
@@ -113,25 +190,27 @@ def _get_scrubbed_by() -> str:
 
 def _detect_risk_tags(text: str) -> list[str]:
     tags: list[str] = []
-    for tag, pattern in INJECTION_PATTERNS:
-        if pattern.search(text) and tag not in tags:
-            tags.append(tag)
+    for variant in _normalize_for_injection_scan(text):
+        for tag, pattern in INJECTION_PATTERNS:
+            if pattern.search(variant) and tag not in tags:
+                tags.append(tag)
     return tags
 
 
 def _has_imperative_instruction(sentence: str) -> bool:
-    return any(pattern.search(sentence) for pattern in IMPERATIVE_INSTRUCTION_PATTERNS)
+    for variant in _normalize_for_injection_scan(sentence):
+        if any(pattern.search(variant) for pattern in IMPERATIVE_INSTRUCTION_PATTERNS):
+            return True
+    return False
 
 
 def is_suspicious_text(text: str) -> bool:
     """True when text looks like a prompt injection or hidden directive."""
     if not text or not text.strip():
         return False
-    return bool(
-        _detect_risk_tags(text)
-        or _has_imperative_instruction(text)
-        or SUSPICIOUS_INJECTION_RE.search(text)
-    )
+    if _detect_risk_tags(text) or _has_imperative_instruction(text):
+        return True
+    return any(SUSPICIOUS_INJECTION_RE.search(v) for v in _normalize_for_injection_scan(text))
 
 
 def _split_sentences(line: str) -> list[str]:
@@ -177,9 +256,19 @@ def strip_imperative_instructions(line: str) -> tuple[str, list[str]]:
     return " ".join(kept).strip(), stripped_sentences
 
 
+def _redact_pii_with_count(text: str) -> tuple[str, int]:
+    total = 0
+    redacted, n_email = EMAIL_RE.subn("[REDACTED_EMAIL]", text)
+    total += n_email
+    redacted, n_phone = PHONE_RE.subn("[REDACTED_PHONE]", redacted)
+    total += n_phone
+    redacted, n_secret = SECRET_TOKEN_RE.subn("[REDACTED_SECRET]", redacted)
+    total += n_secret
+    return redacted, total
+
+
 def _redact_pii(text: str) -> str:
-    redacted = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
-    redacted = PHONE_RE.sub("[REDACTED_PHONE]", redacted)
+    redacted, _ = _redact_pii_with_count(text)
     return redacted
 
 
@@ -293,7 +382,28 @@ def run_gatekeeper(
         if cleaned_line or not imperative_hits:
             surviving_lines.append(cleaned_line)
 
-    scrubbed_text = _redact_pii("\n".join(surviving_lines)).strip()
+    raw_surviving = "\n".join(surviving_lines)
+    if SECRET_TOKEN_RE.search(raw_surviving) and "api_key" not in risk_tags:
+        risk_tags.append("api_key")
+    scrubbed_text, pii_redacted_count = _redact_pii_with_count(raw_surviving)
+    scrubbed_text = scrubbed_text.strip()
+
+    # Never echo raw secrets/PII inside quarantined snippets or injection logs.
+    safe_snippets: list[str] = []
+    for snip in quarantined_snippets:
+        if SECRET_TOKEN_RE.search(snip) and "api_key" not in risk_tags:
+            risk_tags.append("api_key")
+        safe_snip, n_snip = _redact_pii_with_count(snip)
+        pii_redacted_count += n_snip
+        safe_snippets.append(safe_snip)
+    quarantined_snippets = safe_snippets
+
+    safe_injections: list[str] = []
+    for inj in quarantined_injections:
+        safe_inj, _ = _redact_pii_with_count(inj)
+        safe_injections.append(safe_inj)
+    quarantined_injections = safe_injections
+
     quarantined_spans = len(quarantined_snippets) + (1 if invisible_unicode_count > 0 and not quarantined_snippets else 0)
     injection_detected = quarantined_spans > 0
 
@@ -316,6 +426,7 @@ def run_gatekeeper(
     security = SecurityMetadata(
         injection_detected=injection_detected,
         quarantined_spans=quarantined_spans,
+        pii_redacted_count=pii_redacted_count,
         scrubbed_by=scrubbed_by,
         risk_tags=risk_tags,
         quarantined_snippets=quarantined_snippets[:10],

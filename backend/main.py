@@ -1,13 +1,18 @@
 import asyncio
 import base64
 import hashlib
+import inspect
+import json
 import os
 import secrets as py_secrets
 import threading
 import time
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Optional
+
+import anyio
 
 from cachetools import TTLCache
 from dotenv import load_dotenv
@@ -61,15 +66,123 @@ from strainers.orchestrator import (
     run_stage1_strainers,
     run_stage2_strainers,
 )
+from mcp_server import mcp as mcp_server
 
 load_dotenv()
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
+
+def _build_mcp_http_app():
+    """Build the Streamable HTTP MCP ASGI app for mounting at /mcp."""
+    fn = mcp_server.streamable_http_app
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict = {}
+    if "streamable_http_path" in params:
+        kwargs["streamable_http_path"] = "/mcp"
+    if "stateless_http" in params:
+        kwargs["stateless_http"] = True
+    if "transport_security" in params:
+        try:
+            from mcp.server.transport_security import TransportSecuritySettings
+
+            # Cloud Run sits behind a proxy with arbitrary Host headers; auth
+            # is enforced by our Bearer token middleware instead.
+            kwargs["transport_security"] = TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            )
+        except Exception:
+            pass
+    return fn(**kwargs)
+
+
+mcp_http_app = _build_mcp_http_app()
+
+
+def _get_mcp_session_manager():
+    try:
+        return mcp_server.session_manager
+    except Exception:
+        return None
+
+
+@asynccontextmanager
+async def _mcp_session_lifecycle(manager):
+    """Run the MCP StreamableHTTP session manager and allow re-entry.
+
+    The SDK's ``manager.run()`` can only be entered once per instance, which
+    makes repeated FastAPI lifespans (tests, reloads) fail. Mirror its
+    lifecycle around the manager's task group so both production lifespan and
+    the per-request test fallback can reuse the same manager safely.
+    """
+    if (
+        hasattr(manager, "app")
+        and hasattr(manager, "_task_group")
+        and hasattr(manager, "asgi_app")
+    ):
+        async with manager.app.lifespan(manager.app) as lifespan_state:
+            async with anyio.create_task_group() as tg:
+                manager._lifespan_state = lifespan_state
+                manager._task_group = tg
+                try:
+                    yield
+                finally:
+                    tg.cancel_scope.cancel()
+                    manager._task_group = None
+                    manager._lifespan_state = None
+                    for attr in ("_server_instances", "_session_owners"):
+                        registry = getattr(manager, attr, None)
+                        if hasattr(registry, "clear"):
+                            registry.clear()
+        return
+    async with manager.run():
+        yield
+
+
+class _MCPTestFallbackApp:
+    """Ensure mounted MCP works with plain TestClient requests (no lifespan).
+
+    Production Uvicorn runs the FastAPI lifespan once. Starlette's plain
+    ``TestClient(app)`` skips lifespan, so for those requests we start a
+    temporary session-manager lifecycle inside the request's event loop.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        manager = _get_mcp_session_manager()
+        if (
+            scope.get("type") == "http"
+            and manager is not None
+            and hasattr(manager, "_task_group")
+            and getattr(manager, "_task_group", None) is None
+        ):
+            async with _mcp_session_lifecycle(manager):
+                await self.inner(scope, receive, send)
+            return
+        await self.inner(scope, receive, send)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Single-process FastAPI lifespan hosting the mounted /mcp session manager."""
+    session_manager = _get_mcp_session_manager()
+    if session_manager is None:
+        yield
+        return
+    async with _mcp_session_lifecycle(session_manager):
+        yield
+
+
 app = FastAPI(
     title="VeriScrape API",
     description="Real-Time Fact-Verification Firewall for AI Agents",
-    version="1.0.0",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -104,6 +217,52 @@ def _configured_api_key() -> str:
     }:
         return ""
     return raw
+
+
+def _configured_mcp_token() -> str:
+    raw = (os.getenv("VERISCRAPE_MCP_TOKEN") or "").strip()
+    if raw.lower() in {
+        "",
+        "changeme",
+        "none",
+        "null",
+        "your_veriscrape_mcp_token_here",
+    }:
+        return ""
+    return raw
+
+
+def _configured_stream_token() -> str:
+    raw = (os.getenv("VERISCRAPE_STREAM_TOKEN") or "").strip()
+    if raw.lower() in {
+        "",
+        "changeme",
+        "none",
+        "null",
+        "your_veriscrape_stream_token_here",
+    }:
+        return ""
+    return raw
+
+
+def _public_trace_history_enabled() -> bool:
+    raw = (os.getenv("VERISCRAPE_PUBLIC_TRACE_HISTORY") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _provided_api_key(request: FastAPIRequest) -> str:
+    direct = (
+        request.headers.get("X-VeriScrape-Key")
+        or request.headers.get("x-veriscrape-key")
+        or request.headers.get("x-api-key")
+        or ""
+    ).strip()
+    if direct:
+        return direct
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
 
 
 def _rate_limit_settings() -> tuple[int, float]:
@@ -156,37 +315,60 @@ def _is_protected_post_path(path: str) -> bool:
 
 @app.middleware("http")
 async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
-    if request.method == "POST" and _is_protected_post_path(request.url.path):
-        configured_key = _configured_api_key()
-        if configured_key:
-            provided = (
-                request.headers.get("X-VeriScrape-Key")
-                or request.headers.get("x-veriscrape-key")
-                or ""
-            )
-            if not py_secrets.compare_digest(provided, configured_key):
+    path = request.url.path
+
+    # Remote MCP Streamable HTTP auth: optional Bearer token for /mcp.
+    if path.startswith("/mcp"):
+        mcp_token = _configured_mcp_token()
+        if mcp_token:
+            auth = (request.headers.get("authorization") or "").strip()
+            provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not provided or not py_secrets.compare_digest(provided, mcp_token):
                 return JSONResponse(
                     status_code=401,
                     content={
-                        "detail": {
-                            "error": "UNAUTHORIZED",
-                            "message": "Missing or invalid X-VeriScrape-Key header.",
-                        }
+                        "error": "UNAUTHORIZED",
+                        "message": "Valid Bearer token required for /mcp.",
                     },
                 )
+
+    # Optional API key protection for /api/* (SSE has its own stream token).
+    if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/stream":
+        configured_key = _configured_api_key()
+        if configured_key:
+            provided = _provided_api_key(request)
+            if not provided or not py_secrets.compare_digest(provided, configured_key):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": "UNAUTHORIZED",
+                        "message": "Valid API key required.",
+                        "detail": {
+                            "error": "UNAUTHORIZED",
+                            "message": "Valid API key required.",
+                        },
+                    },
+                )
+
+    if request.method == "POST" and _is_protected_post_path(path):
         client_ip = getattr(request.client, "host", None) or "unknown"
         if not _check_rate_limit(client_ip):
             limit, window = _rate_limit_settings()
             return JSONResponse(
                 status_code=429,
                 content={
+                    "error": "RATE_LIMITED",
+                    "message": (
+                        f"Rate limit exceeded ({limit} requests per "
+                        f"{int(window)}s window)."
+                    ),
                     "detail": {
                         "error": "RATE_LIMITED",
                         "message": (
                             f"Rate limit exceeded ({limit} requests per "
                             f"{int(window)}s window)."
                         ),
-                    }
+                    },
                 },
             )
     return await call_next(request)
@@ -376,6 +558,7 @@ def _cache_key(payload: VerifyRequest) -> str:
         f"{payload.url or ''}|{payload.raw_text or ''}|{payload.max_claims}"
         f"|{_pdf_digest(payload.pdf_base64)}"
         f"|{payload.goal or ''}|{payload.mode}"
+        f"|render_js={bool(payload.render_js)}"
         f"|{_security_meta_digest(payload)}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -424,6 +607,190 @@ def _compare_cache_key(payload: CompareRequest) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _is_pure_injection_request(payload: VerifyRequest) -> bool:
+    """True when edge scrubbing removed all visible text and quarantined threats."""
+    if payload.url is not None:
+        return False
+    if payload.raw_text and payload.raw_text.strip():
+        return False
+    if payload.pdf_base64 and payload.pdf_base64.strip():
+        return False
+    meta = payload.security_meta
+    return bool(
+        meta is not None
+        and (
+            meta.injection_detected
+            or bool(meta.quarantined_injections)
+            or meta.hidden_document_span_count > 0
+        )
+    )
+
+
+def _build_pure_injection_envelope(
+    payload: VerifyRequest, *, latency_ms: int
+) -> TrustEnvelope:
+    """Build a finalized BLOCK envelope for edge-scrubbed pure-injection input."""
+    meta = payload.security_meta
+    assert meta is not None
+    injections = [
+        str(item).strip()
+        for item in meta.quarantined_injections
+        if str(item).strip()
+    ]
+    hidden_count = max(0, int(meta.hidden_document_span_count or 0))
+    if not injections:
+        if hidden_count > 0:
+            injections = [
+                "[Hidden Document Text] Hidden document span quarantined by local edge scrubber"
+            ]
+        else:
+            injections = [
+                "[Local Edge Scrubber] Prompt injection quarantined before cloud verification"
+            ]
+    risk_tags = [tag for tag in meta.risk_tags if tag]
+    if hidden_count > 0 and "hidden_document_text" not in risk_tags:
+        risk_tags.append("hidden_document_text")
+    if meta.injection_detected and not risk_tags:
+        risk_tags.append("prompt_injection")
+    claims: list[VerifiedClaim] = []
+    for idx, injection in enumerate(injections[:25], start=1):
+        claims.append(
+            VerifiedClaim(
+                id=idx,
+                claim=injection[:300],
+                status="QUARANTINED",
+                confidence=99,
+                explanation=(
+                    "Adversarial payload quarantined by the local edge scrubber "
+                    "before cloud verification."
+                ),
+                sources=[],
+            )
+        )
+    if hidden_count > len(claims):
+        next_id = len(claims) + 1
+        for idx in range(hidden_count - len(claims)):
+            claims.append(
+                VerifiedClaim(
+                    id=next_id + idx,
+                    claim=(
+                        "[Hidden Document Text] Hidden document span "
+                        f"quarantined by local edge scrubber (#{idx + 1})"
+                    ),
+                    status="QUARANTINED",
+                    confidence=99,
+                    explanation=(
+                        "Hidden document span quarantined by the local edge "
+                        "scrubber before cloud verification."
+                    ),
+                    sources=[],
+                )
+            )
+    security = SecurityMetadata(
+        injection_detected=True,
+        quarantined_spans=max(
+            int(meta.quarantined_spans or 0),
+            len(meta.quarantined_injections),
+            hidden_count,
+            1,
+        ),
+        scrubbed_by=meta.scrubbed_by or "veriscrape-local-edge",
+        risk_tags=risk_tags,
+        quarantined_snippets=[item[:240] for item in injections[:25]],
+        quarantined_injections=injections,
+        hidden_document_span_count=hidden_count,
+        render_engine=meta.render_engine,
+    )
+    reason = (
+        "Pure-injection payload quarantined by local edge scrubber; "
+        "no visible content reached the LLM."
+    )
+    envelope = _build_quarantine_envelope(
+        source_label="raw_text_input",
+        goal=payload.goal or "",
+        security=security,
+        quarantined_claims=claims,
+        reason=reason,
+        latency_ms=latency_ms,
+        vector="prompt-injection",
+    )
+    envelope = finalize_trust_envelope(
+        envelope,
+        source_label="raw_text_input",
+        goal=payload.goal or "",
+        latency_ms=latency_ms,
+        stage1_results=[
+            StrainerResult(
+                name="injection_shield",
+                stage=1,
+                status="QUARANTINED",
+                ms=0,
+                risk_tags=list(security.risk_tags),
+            ),
+            StrainerResult(
+                name="secrets_and_pii_guard", stage=1, status="SKIPPED", ms=0
+            ),
+        ],
+        stage2_results=[
+            StrainerResult(
+                name="claim_verifier",
+                stage=2,
+                status="QUARANTINED",
+                ms=0,
+                risk_tags=list(security.risk_tags),
+            )
+        ],
+        ingest_ms=0,
+        fail_closed_reason=reason,
+        edge_quarantined_injections=list(injections),
+        hidden_document_span_count=hidden_count,
+    )
+    return envelope.model_copy(
+        update={
+            "gatekeeper": {
+                "content_type": "general",
+                "injection_risk": "high",
+                "has_factual_claims": False,
+                "confidence": 0.0,
+                "tools_to_open": [],
+                "routing_reason": (
+                    "Pure-injection payload quarantined during local edge scrub; "
+                    "cloud LLM calls skipped."
+                ),
+                "latency_ms": 0.0,
+                "baseline_strainers_required": [
+                    "injection_shield",
+                    "secrets_and_pii_guard",
+                ],
+            },
+            "render_engine": meta.render_engine,
+        }
+    )
+
+
+def _sanitize_trace_payload_for_stream(message: str) -> str:
+    """Strip raw envelope/document bodies before SSE delivery outside demos."""
+    try:
+        event = json.loads(message)
+    except Exception:
+        return message
+    if not isinstance(event, dict):
+        return message
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    safe_data: dict = {}
+    for key in ("caller", "overall_trust_score", "latency_ms", "grounding_degraded"):
+        if key in data:
+            safe_data[key] = data[key]
+    safe_event = {
+        "trace_id": event.get("trace_id"),
+        "run_id": event.get("run_id"),
+        "stage": event.get("stage"),
+        "ts_ms": event.get("ts_ms"),
+        "data": safe_data,
+    }
+    return json.dumps(safe_event)
+
+
 @app.get("/health")
 async def health():
     return {
@@ -434,17 +801,45 @@ async def health():
 
 
 @app.get("/api/stream")
-async def stream_traces(run_id: str | None = None):
-    scoped_run_id = (run_id or "").strip() or None
+async def stream_traces(
+    request: FastAPIRequest,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    token: str | None = None,
+):
+    stream_token = _configured_stream_token()
+    if stream_token:
+        provided = (
+            token
+            or (request.headers.get("X-Stream-Token") or "").strip()
+            or ""
+        )
+        auth = (request.headers.get("authorization") or "").strip()
+        if not provided and auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided or not py_secrets.compare_digest(provided, stream_token):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": "UNAUTHORIZED",
+                    "message": "Valid stream token required for /api/stream.",
+                },
+            )
+
+    scoped_run_id = (run_id or session_id or "").strip() or None
+    public_history = _public_trace_history_enabled()
     queue = tracer.subscribe(scoped_run_id)
+
+    def _prepare(message: str) -> str:
+        return message if public_history else _sanitize_trace_payload_for_stream(message)
 
     async def event_generator():
         try:
             for past in tracer.get_history(scoped_run_id):
-                yield f"data: {past}\n\n"
+                yield f"data: {_prepare(past)}\n\n"
             while True:
                 msg = await queue.get()
-                yield f"data: {msg}\n\n"
+                yield f"data: {_prepare(msg)}\n\n"
         finally:
             tracer.unsubscribe(queue, scoped_run_id)
             tracer.cleanup_run(scoped_run_id)
@@ -507,6 +902,28 @@ async def verify_endpoint(
         )
         return cached_env
 
+    # Pure-injection edge-scrub fast path: local MCP agent removed every visible
+    # character but quarantined an injection/hidden span. Never scrape or send
+    # an empty payload to the LLM; fail closed with a 200 BLOCK envelope.
+    if _is_pure_injection_request(payload):
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        envelope = _build_pure_injection_envelope(payload, latency_ms=latency_ms)
+        response.headers["X-Cache-Status"] = "MISS"
+        response.headers["X-Latency-Ms"] = str(latency_ms)
+        await tracer.emit(
+            trace_id,
+            "COMPLETE",
+            {
+                "caller": payload.caller,
+                "latency_ms": latency_ms,
+                "raw_chars": 0,
+                "clean_context_chars": 0,
+                "overall_trust_score": envelope.overall_trust_score,
+                "envelope": envelope.model_dump(),
+            },
+        )
+        return envelope
+
     # Stage 2: Ingestion, Sanitization & Local Gatekeeper
     # CPU-bound BeautifulSoup / PyMuPDF / Trafilatura parsing runs off the
     # asyncio event loop. All three ingestion modes share the exact same
@@ -515,6 +932,7 @@ async def verify_endpoint(
     raw_chars = len(payload.raw_text) if payload.raw_text else 0
     is_pdf_input = bool(payload.pdf_base64 and payload.pdf_base64.strip())
     web_risk_payload: dict | None = None
+    render_engine: str | None = None
 
     if is_pdf_input:
         # PDF upload: split hidden spans (white text, micro-text, off-canvas,
@@ -548,7 +966,10 @@ async def verify_endpoint(
     else:
         source_label = str(payload.url)
         try:
-            scrape_res = await fetch_and_clean(source_label)
+            if payload.render_js:
+                scrape_res = await fetch_and_clean(source_label, render_js=True)
+            else:
+                scrape_res = await fetch_and_clean(source_label)
         except ScrapeError as exc:
             raise HTTPException(
                 status_code=422,
@@ -558,6 +979,7 @@ async def verify_endpoint(
                     "hint": "Switch to the 'Paste Raw Text' tab to verify this content directly.",
                 },
             ) from exc
+        render_engine = getattr(scrape_res, "render_engine", None) or "httpx"
         threat_types = [
             str(t).upper()
             for t in list(getattr(scrape_res, "threat_types", []) or [])
@@ -592,6 +1014,14 @@ async def verify_endpoint(
                 ),
                 latency_ms=latency_ms,
             )
+            env = env.model_copy(
+                update={
+                    "security": env.security.model_copy(
+                        update={"render_engine": render_engine}
+                    ),
+                    "render_engine": render_engine,
+                }
+            )
             env = finalize_trust_envelope(
                 env,
                 source_label=source_label,
@@ -616,12 +1046,14 @@ async def verify_endpoint(
                 ),
                 "latency_ms": 0.0,
                 "web_risk": web_risk_payload,
+                "render_engine": render_engine,
             }
             env = env.model_copy(
                 update={
                     "gatekeeper": gatekeeper_payload,
                     "source": source_label,
                     "goal": payload.goal or "",
+                    "render_engine": render_engine,
                 }
             )
             response.headers["X-Cache-Status"] = "MISS"
@@ -659,6 +1091,10 @@ async def verify_endpoint(
     gate = pipeline_res.gate
     cleaned_text = pipeline_res.scrubbed_text
     effective_security = pipeline_res.security
+    if render_engine:
+        effective_security = effective_security.model_copy(
+            update={"render_engine": render_engine}
+        )
     quarantined_claims = list(pipeline_res.quarantined_claims)
     stage1_results = list(pipeline_res.stage1_results)
     shadow_buffer = list(pipeline_res.shadow_buffer)
@@ -802,6 +1238,7 @@ async def verify_endpoint(
         "latency_ms": 0.0,
         "pre_quarantined_count": pre_quarantined_count,
         "baseline_strainers_required": ["injection_shield", "secrets_and_pii_guard"],
+        "render_engine": render_engine,
     }
     routing_manifest = None
     stage2_results = []
@@ -834,6 +1271,7 @@ async def verify_endpoint(
             "model_armor_status": routing_manifest.model_armor_status,
             "iap_blocked": routing_manifest.iap_blocked,
             "pre_quarantined_count": pre_quarantined_count,
+            "render_engine": render_engine,
         }
         await tracer.emit(trace_id, "stage_gatekeeper", routing_payload)
         if (
@@ -1125,7 +1563,9 @@ async def verify_endpoint(
         edge_quarantined_injections=list(effective_security.quarantined_injections),
         hidden_document_span_count=effective_security.hidden_document_span_count,
     )
-    envelope = envelope.model_copy(update={"gatekeeper": routing_payload})
+    envelope = envelope.model_copy(
+        update={"gatekeeper": routing_payload, "render_engine": render_engine}
+    )
 
     # Never cache fail-closed envelopes: they are transient (e.g. timeout or
     # upstream outage) and caching them would pin a false BLOCK for an hour.
@@ -1143,9 +1583,12 @@ async def verify_endpoint(
             "latency_ms": elapsed_ms,
             "raw_chars": raw_chars,
             "clean_context_chars": len(envelope.clean_agent_context),
-            "pii_redacted_count": payload.security_meta.pii_redacted_count
-            if payload.security_meta
-            else 0,
+            "pii_redacted_count": max(
+                effective_security.pii_redacted_count,
+                payload.security_meta.pii_redacted_count
+                if payload.security_meta
+                else 0,
+            ),
             "overall_trust_score": envelope.overall_trust_score,
             "envelope": envelope.model_dump(),
         },
@@ -1562,3 +2005,9 @@ async def compare_agents_endpoint(
                 "message": f"Live A/B comparison failed: {exc}",
             },
         ) from exc
+
+
+# Mount Remote MCP Streamable HTTP at /mcp (single Cloud Run URL serves REST + MCP).
+# The sub-app internally routes /mcp, so it is mounted at "/" after all REST
+# routes to avoid a /mcp/mcp prefix or trailing-slash redirect.
+app.mount("/", _MCPTestFallbackApp(mcp_http_app))

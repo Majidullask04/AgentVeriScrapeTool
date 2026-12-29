@@ -44,7 +44,7 @@ import { SplitFlapValue, type SplitFlapTone } from "./SplitFlapValue";
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === "true";
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_BYTES = 15 * 1024 * 1024;
 
 function extractApiErrorDetail(detail: unknown, fallback: string): string {
   if (typeof detail === "string" && detail.trim()) return detail;
@@ -148,6 +148,18 @@ function formatSourceLabel(source: string): string {
   }
 }
 
+function createRunId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  }
+  return `run_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+}
+
 export function VeriScrapeWorkbench() {
   const [inputMode, setInputMode] = useState<InputMode>("url");
   const [urlInput, setUrlInput] = useState<string>("");
@@ -168,6 +180,7 @@ export function VeriScrapeWorkbench() {
   const [resultSeq, setResultSeq] = useState(0);
 
   const [isLoading, setIsLoading] = useState(false);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [pipelineStepIdx, setPipelineStepIdx] = useState(0);
   const [scrapeBlockedMsg, setScrapeBlockedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -204,7 +217,8 @@ export function VeriScrapeWorkbench() {
         });
         setResultSeq((seq) => seq + 1);
       }
-    }
+    },
+    activeRunId
   );
 
   useEffect(() => {
@@ -247,7 +261,7 @@ export function VeriScrapeWorkbench() {
         return false;
       }
       if (targetPdf.size > MAX_PDF_BYTES) {
-        setErrorMsg("PDF is larger than the 10 MB upload limit.");
+        setErrorMsg("PDF is larger than the 15 MB upload limit.");
         return false;
       }
     }
@@ -277,6 +291,8 @@ export function VeriScrapeWorkbench() {
     }
 
     setIsLoading(true);
+    const runId = createRunId();
+    setActiveRunId(runId);
     try {
       // URL payloads carry a url; raw-text payloads never carry a source URL
       // (backend labels them "raw_text_input"); PDF payloads upload as
@@ -290,6 +306,7 @@ export function VeriScrapeWorkbench() {
         form.append("caller", "web-playground");
         res = await fetch(`${API_BASE_URL}/api/verify-document`, {
           method: "POST",
+          headers: { "X-Run-Id": runId },
           body: form,
         });
       } else {
@@ -299,7 +316,10 @@ export function VeriScrapeWorkbench() {
             : { raw_text: targetText, max_claims: 10 };
         res = await fetch(`${API_BASE_URL}/api/verify`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Run-Id": runId,
+          },
           body: JSON.stringify(payload),
         });
       }
@@ -387,7 +407,7 @@ export function VeriScrapeWorkbench() {
       }
       if (targetPdf.size > MAX_PDF_BYTES) {
         setCompareResult(null);
-        setCompareError("PDF is larger than the 10 MB upload limit.");
+        setCompareError("PDF is larger than the 15 MB upload limit.");
         return;
       }
     }
@@ -395,6 +415,8 @@ export function VeriScrapeWorkbench() {
     setCompareError(null);
     setCompareResult(null);
     setCompareLoading(true);
+    const runId = createRunId();
+    setActiveRunId(runId);
 
     try {
       let payload: CompareRequest;
@@ -420,7 +442,10 @@ export function VeriScrapeWorkbench() {
 
       const res = await fetch(`${API_BASE_URL}/api/compare`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Run-Id": runId,
+        },
         body: JSON.stringify(payload),
       });
 
@@ -482,7 +507,7 @@ export function VeriScrapeWorkbench() {
       return;
     }
     if (file.size > MAX_PDF_BYTES) {
-      setErrorMsg("PDF is larger than the 10 MB upload limit.");
+      setErrorMsg("PDF is larger than the 15 MB upload limit.");
       return;
     }
     setErrorMsg(null);
@@ -519,6 +544,9 @@ export function VeriScrapeWorkbench() {
       return INPUT_MODES[(idx + delta + INPUT_MODES.length) % INPUT_MODES.length];
     });
     setErrorMsg(null);
+    setScrapeBlockedMsg(null);
+    setCompareResult(null);
+    setActivePresetId(null);
   }
 
   function handleInspectorKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
@@ -726,6 +754,9 @@ export function VeriScrapeWorkbench() {
                 onClick={() => {
                   setInputMode("url");
                   setErrorMsg(null);
+                  setScrapeBlockedMsg(null);
+                  setCompareResult(null);
+                  setActivePresetId(null);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium transition-colors ${inputMode === "url"
                     ? "bg-white text-[#09090B] ring-1 ring-[#E4E4E7]"
@@ -743,6 +774,9 @@ export function VeriScrapeWorkbench() {
                 onClick={() => {
                   setInputMode("raw_text");
                   setErrorMsg(null);
+                  setScrapeBlockedMsg(null);
+                  setCompareResult(null);
+                  setActivePresetId(null);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium transition-colors ${inputMode === "raw_text"
                     ? "bg-white text-[#09090B] ring-1 ring-[#E4E4E7]"
@@ -760,6 +794,9 @@ export function VeriScrapeWorkbench() {
                 onClick={() => {
                   setInputMode("pdf");
                   setErrorMsg(null);
+                  setScrapeBlockedMsg(null);
+                  setCompareResult(null);
+                  setActivePresetId(null);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium transition-colors ${inputMode === "pdf"
                     ? "bg-white text-[#09090B] ring-1 ring-[#E4E4E7]"
@@ -836,7 +873,7 @@ export function VeriScrapeWorkbench() {
                         </span>
                         <span className="text-[#71717A]">
                           {" "}
-                          (.pdf, max 10 MB) — hidden text layers are inspected
+                          (.pdf, max 15 MB) — hidden text layers are inspected
                           locally before any claim reaches the LLM.
                         </span>
                       </div>

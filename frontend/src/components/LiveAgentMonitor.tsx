@@ -164,7 +164,9 @@ export function LiveAgentMonitor({
   const cleanCharsDisplay = `${cleanChars} chars${
     cleanChars < rawChars
       ? ` (${noisePct}% noise cut)`
-      : " (verified + cited)"
+      : verifiedCount > 0
+        ? " (verified + cited)"
+        : " (sanitized)"
   }`;
   const trustMathDisplay = `Weighted formula = ${currentEnvelope.overall_trust_score} / 100`;
   const callerSizeRaw = `${caller} · ${

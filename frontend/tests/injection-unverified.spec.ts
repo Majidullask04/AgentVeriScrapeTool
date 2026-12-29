@@ -81,7 +81,7 @@ const VERIFY_ENVELOPE = {
 };
 
 async function stubBackend(page: Page) {
-  await page.route("**/api/stream", async (route: Route) => {
+  await page.route("**/api/stream*", async (route: Route) => {
     await route.fulfill({
       status: 200,
       headers: {
