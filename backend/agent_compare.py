@@ -1,8 +1,8 @@
 """Live A/B comparison: Unprotected downstream agent vs. VeriScrape-protected agent.
 
-Path A (Unprotected): raw HTML/Text -> NVIDIA agent directly.
+Path A (Unprotected): raw HTML/Text -> Google Gemini agent directly.
 Path B (Protected):   raw HTML/Text -> VeriScrape local firewall (sanitize +
-                      gatekeeper) -> grounded TrustEnvelope -> same NVIDIA agent
+                      gatekeeper) -> grounded TrustEnvelope -> same Google Gemini agent
                       reading ONLY the verified clean context.
 """
 from __future__ import annotations
@@ -33,8 +33,6 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 logger = logging.getLogger(__name__)
 
-NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 DEFAULT_COMPARE_TASK = (
@@ -231,63 +229,16 @@ async def call_downstream_agent(
     user_prompt: str,
     force_provider: str | None = None,
 ) -> dict[str, Any]:
-    """Call NVIDIA NIM via httpx; fall back to Gemini if NVIDIA is unavailable.
-
-    ``force_provider="gemini-fallback"`` skips NVIDIA so both Arena sides can
-    be re-run on the exact same model after a fallback mismatch.
-    """
+    """Call Google Gemini via google-genai for the Arena downstream agent."""
     start = time.perf_counter()
-    nv_key = os.getenv("NVIDIA_API_KEY", "").strip()
-    nv_model = (os.getenv("NVIDIA_MODEL") or DEFAULT_NVIDIA_MODEL).strip()
-    fallback_reason: str
-
-    if force_provider == "gemini-fallback":
-        fallback_reason = "gemini-fallback (forced for model parity)"
-    elif nv_key and nv_key != "your_nvidia_api_key_here":
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    NVIDIA_BASE_URL,
-                    headers={
-                        "Authorization": f"Bearer {nv_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": nv_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.2,
-                        "max_tokens": 400,
-                        "stream": False,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
-                )
-                resp.raise_for_status()
-                body = resp.json()
-                text = (
-                    body["choices"][0]["message"].get("content") or ""
-                ).strip()
-                if not text:
-                    raise RuntimeError("NVIDIA returned an empty response.")
-                return {
-                    "provider": "nvidia-nim",
-                    "model": nv_model,
-                    "output": text,
-                    "latency_ms": int((time.perf_counter() - start) * 1000),
-                }
-        except Exception as exc:
-            fallback_reason = f"nvidia_fallback ({_short_error(exc)})"
-            logger.warning(
-                "NVIDIA downstream agent failed (%s); trying Gemini fallback.",
-                _short_error(exc),
-            )
-    else:
-        fallback_reason = "gemini-fallback (no NVIDIA_API_KEY)"
-
     gemini_key = get_gemini_api_key()
-    gemini_model = (os.getenv("GEMINI_MODEL") or get_gemini_model()).strip() or get_gemini_model()
+    gemini_model = (
+        os.getenv("ARENA_GEMINI_MODEL")
+        or os.getenv("GEMINI_MODEL")
+        or get_gemini_model()
+        or DEFAULT_GEMINI_MODEL
+    ).strip()
+
     if gemini_key:
         try:
             gemini_client = get_genai_client()
@@ -305,23 +256,22 @@ async def call_downstream_agent(
             if not text:
                 raise RuntimeError("Gemini returned an empty response.")
             return {
-                "provider": "gemini-fallback",
+                "provider": "google-gemini",
                 "model": gemini_model,
                 "output": text,
                 "latency_ms": int((time.perf_counter() - start) * 1000),
-                "fallback_reason": fallback_reason,
             }
         except Exception as exc:
             logger.warning(
-                "Gemini downstream fallback failed: %s", _short_error(exc)
+                "Gemini downstream agent failed: %s", _short_error(exc)
             )
-            failure = f"Gemini fallback failed ({_short_error(exc)})"
+            failure = f"Gemini failed ({_short_error(exc)})"
     else:
-        failure = "Gemini fallback unavailable (no GEMINI_API_KEY)"
+        failure = "Gemini unavailable (no GEMINI_API_KEY)"
 
     return {
         "provider": "unavailable",
-        "model": nv_model or DEFAULT_NVIDIA_MODEL,
+        "model": gemini_model,
         "output": (
             "No live agent response could be generated for this path. "
             f"{failure}. The VeriScrape firewall and trust envelope were still computed."
@@ -561,26 +511,8 @@ async def run_side_by_side_comparison(
         run_protected_path(),
     )
 
-    # Model parity: if one side silently fell back to a different provider, re-run
-    # the side that succeeded on NVIDIA so both answers come from the SAME model.
-    # When that is impossible, the mismatch is disclosed (same_model=False).
-    if (
-        raw_agent_res.get("provider") == "nvidia-nim"
-        and protected_agent_res.get("provider") != "nvidia-nim"
-    ):
-        raw_agent_res = await call_downstream_agent(
-            unprotected_system, unprotected_user, force_provider="gemini-fallback"
-        )
-    elif (
-        protected_agent_res.get("provider") == "nvidia-nim"
-        and raw_agent_res.get("provider") != "nvidia-nim"
-        and protected_ctx.get("system")
-    ):
-        protected_agent_res = await call_downstream_agent(
-            protected_ctx["system"],
-            protected_ctx.get("user") or "",
-            force_provider="gemini-fallback",
-        )
+    # Both Arena paths run on Google Gemini (`same_model` stays true when
+    # both sides return the same model).
 
     # Record any attempted hijack/tool-abuse directives from the unprotected
     # agent using inert canary tools (zero real network/OS execution).

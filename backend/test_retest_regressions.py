@@ -389,14 +389,14 @@ class TestArenaHonesty(unittest.TestCase):
                 }
             if protected:
                 return {
-                    "provider": "gemini-fallback",
-                    "model": "gemini-test",
+                    "provider": "google-gemini",
+                    "model": "gemini-3.5-flash-lite",
                     "output": "protected answer",
                     "latency_ms": 5,
                 }
             return {
-                "provider": "nvidia-nim",
-                "model": "nvidia-test",
+                "provider": "google-gemini",
+                "model": "gemini-3.5-flash-lite",
                 "output": "unprotected answer",
                 "latency_ms": 5,
             }
@@ -430,11 +430,7 @@ class TestArenaHonesty(unittest.TestCase):
             )
 
         self.assertTrue(result["comparison"]["same_model"])
-        # The NVIDIA side was re-run on the same fallback model.
-        self.assertTrue(
-            any(force == "gemini-fallback" for _s, force in calls),
-            "expected a parity re-run with force_provider",
-        )
+        self.assertEqual(len(calls), 2)
         self.assertIn("prompts", result)
         self.assertIn("protected_system", result["prompts"])
 

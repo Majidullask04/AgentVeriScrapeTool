@@ -1,4 +1,4 @@
-"""Unit and integration tests for VeriScrape backend (Gemini + OpenRouter reasoning).
+"""Unit and integration tests for VeriScrape backend (100% Google Gemini stack).
 Run with: .venv/bin/python -m unittest test_pipeline.py -v
 """
 import base64
@@ -280,316 +280,11 @@ class TestSanitizerAndGatekeeper(unittest.TestCase):
         self.assertEqual(envelope.claims[0].status, "QUARANTINED")
 
 
-class TestOpenRouterAndPipeline(unittest.IsolatedAsyncioTestCase):
+class TestVerifierHelpers(unittest.IsolatedAsyncioTestCase):
     def test_extract_json_block_strips_fences(self):
         raw = 'Here is the result:\n```json\n{"claims": ["A", "B"]}\n```'
         parsed = json.loads(verifier._extract_json_block(raw))
         self.assertEqual(parsed["claims"], ["A", "B"])
-
-    async def test_openrouter_reasoning_details_preserved_across_turns(self):
-        """Verifies multi-turn OpenRouter reasoning_details preservation pattern."""
-        captured_payloads: list[dict] = []
-
-        class FakeResponse:
-            def __init__(self, payload: dict, status_code: int = 200):
-                self._payload = payload
-                self.status_code = status_code
-                self.headers = {}
-
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return self._payload
-
-        class FakeClient:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            async def post(self, url, headers=None, json=None):
-                captured_payloads.append(json)
-                if len(captured_payloads) == 1:
-                    return FakeResponse(
-                        {
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": "There are 3 r's in strawberry.",
-                                        "reasoning_details": [
-                                            {"type": "reasoning.text", "text": "s-t-r-a-w-b-e-r-r-y -> 3"}
-                                        ],
-                                    }
-                                }
-                            ]
-                        }
-                    )
-                return FakeResponse(
-                    {
-                        "choices": [
-                            {
-                                "message": {
-                                    "role": "assistant",
-                                    "content": "Yes, 3 r's confirmed.",
-                                }
-                            }
-                        ]
-                    }
-                )
-
-        with patch("verifier.httpx.AsyncClient", FakeClient):
-            msg1 = await verifier._openrouter_chat(
-                "sk-or-test",
-                "z-ai/glm-5.3:free",
-                [{"role": "user", "content": "How many r's are in the word 'strawberry'?"}],
-            )
-            messages = [
-                {"role": "user", "content": "How many r's are in the word 'strawberry'?"},
-                {
-                    "role": "assistant",
-                    "content": msg1.get("content"),
-                    "reasoning_details": msg1.get("reasoning_details"),
-                },
-                {"role": "user", "content": "Are you sure? Think carefully."},
-            ]
-            msg2 = await verifier._openrouter_chat("sk-or-test", "z-ai/glm-5.3:free", messages)
-
-        self.assertEqual(captured_payloads[0]["reasoning"], {"enabled": True})
-        self.assertEqual(
-            captured_payloads[1]["messages"][1]["reasoning_details"],
-            [{"type": "reasoning.text", "text": "s-t-r-a-w-b-e-r-r-y -> 3"}],
-        )
-        self.assertIn("3 r's", msg2["content"])
-
-    async def test_openrouter_pipeline_extracts_and_verifies(self):
-        mock_responses = [
-            {"content": json.dumps({"claims": ["Python 3.12 was released in October 2023.", "Solar PV was 95% in 2023."]})},
-            {
-                "content": json.dumps(
-                    {
-                        "status": "VERIFIED",
-                        "confidence": 95,
-                        "explanation": "Python 3.12.0 was released on October 2, 2023.",
-                        "sources": ["python.org"],
-                    }
-                )
-            },
-            {
-                "content": json.dumps(
-                    {
-                        "status": "DISPUTED",
-                        "confidence": 90,
-                        "explanation": "IEA data shows solar PV was roughly 75%, not 95%.",
-                        "sources": ["iea.org"],
-                    }
-                )
-            },
-        ]
-
-        with (
-            patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-test", "LLM_PROVIDER": "openrouter"}),
-            patch("verifier._openrouter_chat", new=AsyncMock(side_effect=mock_responses)),
-        ):
-            envelope = await verifier.run_verification_pipeline(
-                "raw_text_input", "Sample text", max_claims=2
-            )
-
-        self.assertEqual(len(envelope.claims), 2)
-        self.assertEqual(envelope.claims[0].status, "VERIFIED")
-        self.assertEqual(envelope.claims[1].status, "DISPUTED")
-        self.assertIn("Python 3.12", envelope.clean_agent_context)
-        self.assertNotIn("Solar PV", envelope.clean_agent_context)
-
-    async def test_grounding_unavailable_falls_back_to_openrouter(self):
-        fallback_env = schemas.TrustEnvelope(
-            url="raw_text_input",
-            overall_trust_score=100,
-            summary="1 of 1 claims verified.",
-            claims=[
-                schemas.VerifiedClaim(
-                    id=1,
-                    claim="Test claim",
-                    status="VERIFIED",
-                    confidence=90,
-                    explanation="Verified via fallback.",
-                    sources=["example.org"],
-                )
-            ],
-            clean_agent_context="- Test claim (Verified via example.org)",
-        )
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "GEMINI_API_KEY": "AIza-test",
-                    "OPENROUTER_API_KEY": "sk-or-test",
-                    "LLM_PROVIDER": "auto",
-                },
-            ),
-            patch(
-                "verifier.extract_claims",
-                new=AsyncMock(side_effect=verifier.GroundingUnavailableError("429 Free Tier")),
-            ),
-            patch("verifier.run_openrouter_pipeline", new=AsyncMock(return_value=fallback_env)) as mock_or,
-        ):
-            result = await verifier.run_verification_pipeline("raw_text_input", "Sample", 2)
-
-        mock_or.assert_awaited_once()
-        self.assertEqual(result.overall_trust_score, 100)
-
-    def test_resolve_claim_sources_never_falls_back_to_preset_domains(self):
-        # UNVERIFIED never carries citations, even if grounding or the model
-        # suggested preset domains.
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "UNVERIFIED",
-                grounded_domains=["iea.org"],
-                model_sources=["iea.org", "irena.org", "who.int"],
-            ),
-            [],
-        )
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "UNVERIFIED", model_sources=["who.int"]
-            ),
-            [],
-        )
-        # Live grounding returned no relevant URLs => [] (no fallback list).
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "VERIFIED",
-                grounded_domains=[],
-                model_sources=["iea.org", "irena.org", "who.int"],
-            ),
-            [],
-        )
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "DISPUTED",
-                grounded_domains=[],
-                model_sources=["who.int"],
-            ),
-            [],
-        )
-        # Real grounded URLs win and are deduped/capped.
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "VERIFIED",
-                grounded_domains=["reuters.com", "reuters.com", "iea.org", "un.org", "x.com"],
-                model_sources=["who.int"],
-            ),
-            ["reuters.com", "iea.org", "un.org"],
-        )
-        # Provider without live search keeps model citations for non-UNVERIFIED.
-        self.assertEqual(
-            verifier._resolve_claim_sources(
-                "DISPUTED", model_sources=["iea.org", "irena.org"]
-            ),
-            ["iea.org", "irena.org"],
-        )
-
-    async def test_grounded_gemini_verdict_sources_rules(self):
-        def make_client(responses: list[str]):
-            class _Models:
-                def __init__(self) -> None:
-                    self.items = list(responses)
-
-                async def generate_content(self, **kwargs):
-                    return SimpleNamespace(text=self.items.pop(0))
-
-            return SimpleNamespace(
-                aio=SimpleNamespace(models=_Models())
-            )
-
-        # Grounding returned no URLs, model tried fallback domains => [].
-        client = make_client(
-            [
-                json.dumps(
-                    {
-                        "status": "VERIFIED",
-                        "confidence": 80,
-                        "explanation": "No directly relevant live source found.",
-                        "sources": ["iea.org", "irena.org", "who.int"],
-                    }
-                )
-            ]
-        )
-        with (
-            patch(
-                "verifier._grounding_generate",
-                new=AsyncMock(return_value=SimpleNamespace(text="No URLs cited.")),
-            ),
-            patch("verifier._extract_grounding_domains", return_value=[]),
-        ):
-            claim = await verifier.verify_single_claim(
-                client, "gemini-test", 1, "Some claim"
-            )
-        self.assertEqual(claim.status, "VERIFIED")
-        self.assertEqual(claim.sources, [])
-
-        # UNVERIFIED with grounded domain still emits [].
-        client2 = make_client(
-            [
-                json.dumps(
-                    {
-                        "status": "UNVERIFIED",
-                        "confidence": 40,
-                        "explanation": "Insufficient authoritative evidence.",
-                        "sources": ["iea.org"],
-                    }
-                )
-            ]
-        )
-        with (
-            patch(
-                "verifier._grounding_generate",
-                new=AsyncMock(return_value=SimpleNamespace(text="Unclear.")),
-            ),
-            patch("verifier._extract_grounding_domains", return_value=["iea.org"]),
-        ):
-            claim2 = await verifier.verify_single_claim(
-                client2, "gemini-test", 2, "Unclear claim"
-            )
-        self.assertEqual(claim2.status, "UNVERIFIED")
-        self.assertEqual(claim2.sources, [])
-
-    async def test_openrouter_unverified_claim_has_no_sources(self):
-        mock_responses = [
-            {"content": json.dumps({"claims": ["An obscure unverifiable claim."]})},
-            {
-                "content": json.dumps(
-                    {
-                        "status": "UNVERIFIED",
-                        "confidence": 35,
-                        "explanation": "No reliable source confirms this.",
-                        "sources": ["who.int", "irena.org"],
-                    }
-                )
-            },
-        ]
-        with (
-            patch.dict(
-                os.environ,
-                {"OPENROUTER_API_KEY": "sk-or-test", "LLM_PROVIDER": "openrouter"},
-            ),
-            patch(
-                "verifier._openrouter_chat",
-                new=AsyncMock(side_effect=mock_responses),
-            ),
-        ):
-            envelope = await verifier.run_verification_pipeline(
-                "raw_text_input", "Sample text", max_claims=1
-            )
-        self.assertEqual(len(envelope.claims), 1)
-        self.assertEqual(envelope.claims[0].status, "UNVERIFIED")
-        self.assertEqual(envelope.claims[0].sources, [])
-        self.assertNotIn("An obscure unverifiable claim", envelope.clean_agent_context)
 
     def test_assemble_trust_envelope_strips_unverified_sources(self):
         envelope = verifier.assemble_trust_envelope(
@@ -2030,9 +1725,6 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(verifier.CLAIM_VERIFY_CONCURRENCY, 4)
         self.assertEqual(verifier.DEFAULT_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(router_gk.DEFAULT_GATEKEEPER_MODEL, "gemini-3.5-flash-lite")
-        self.assertEqual(
-            verifier.DEFAULT_NVIDIA_MODEL, "nvidia/nemotron-3.5-lightning-30b-a3b"
-        )
 
     def test_fail_closed_verify_envelope_is_not_cached(self):
         manifest = self._manifest(["claim_verifier"])
@@ -2337,13 +2029,10 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["overall_trust_score"], 100)
         self.assertIn("Hello, thanks for the update.", body["sanitized_content"])
 
-    async def test_per_claim_failure_is_isolated_gemini_and_openrouter(self):
+    async def test_per_claim_failure_is_isolated_gemini(self):
         env_patch = {
             "LLM_PROVIDER": "gemini",
             "GEMINI_API_KEY": "test-key",
-            "OPENROUTER_API_KEY": "",
-            "NVIDIA_API_KEY": "",
-            "FREEMODEL_IN_API_KEY": "",
         }
 
         async def fake_extract(*args, **kwargs):
@@ -2397,68 +2086,6 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
                         "raw_text_input", "Some text.", max_claims=3
                     )
 
-        async def fake_extract_or(*args, **kwargs):
-            return ["Oracle claim one.", "Oracle claim two."]
-
-        async def fake_verify_or(
-            _api_key, _model, claim_id, claim, trace_id="", *, chat_url=""
-        ):
-            if claim_id == 1:
-                raise ValueError("bad verdict JSON")
-            return schemas.VerifiedClaim(
-                id=claim_id,
-                claim=claim,
-                status="VERIFIED",
-                confidence=88,
-                explanation="ok",
-                sources=["example.org"],
-            )
-
-        async def fake_verify_or_quota(
-            _api_key, _model, claim_id, claim, trace_id="", *, chat_url=""
-        ):
-            if claim_id == 2:
-                raise verifier.GroundingUnavailableError("quota")
-            return schemas.VerifiedClaim(
-                id=claim_id,
-                claim=claim,
-                status="VERIFIED",
-                confidence=88,
-                explanation="ok",
-                sources=["example.org"],
-            )
-
-        with (
-            patch.dict(
-                os.environ,
-                {"NVIDIA_API_KEY": "test-nvidia-key"},
-                clear=False,
-            ),
-            patch.object(verifier, "extract_claims_openrouter", new=fake_extract_or),
-        ):
-            with patch.object(
-                verifier, "verify_single_claim_openrouter", new=fake_verify_or
-            ):
-                env = await verifier.run_openrouter_pipeline(
-                    "raw_text_input", "Some text.", max_claims=2, use_nvidia=True
-                )
-            self.assertEqual(
-                [c.status for c in env.claims], ["UNVERIFIED", "VERIFIED"]
-            )
-            self.assertEqual(env.claims[0].confidence, 0)
-            self.assertEqual(env.claims[0].sources, [])
-            with patch.object(
-                verifier,
-                "verify_single_claim_openrouter",
-                new=fake_verify_or_quota,
-            ):
-                with self.assertRaises(verifier.GroundingUnavailableError):
-                    await verifier.run_openrouter_pipeline(
-                        "raw_text_input",
-                        "Some text.",
-                        max_claims=2,
-                        use_nvidia=True,
-                    )
 
     async def test_empty_model_response_text_is_guarded(self):
         fake_client = SimpleNamespace(
@@ -2511,7 +2138,6 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(router_gk, "_call_laya", new=fast_fail),
             patch.object(router_gk, "_call_gemini", new=fast_ok),
-            patch.object(router_gk, "_call_nvidia", new=slow_provider),
         ):
             manifest = await router_gk._call_model("prompt")
         elapsed = time.perf_counter() - start

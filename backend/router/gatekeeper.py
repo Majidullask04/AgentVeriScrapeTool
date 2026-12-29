@@ -47,11 +47,8 @@ ALL_TOOLS: list[str] = [
 
 DEFAULT_LAYA_MODEL = "laya-fast"
 DEFAULT_GATEKEEPER_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
-DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GATEKEEPER_TIMEOUT_MS = 3000
 DEFAULT_LAYA_TIMEOUT_S = 1.5
-DEFAULT_NVIDIA_TIMEOUT_S = 2.5
 TOOL_ORDER = (
     "injection_shield",
     "secrets_and_pii_guard",
@@ -552,48 +549,12 @@ def _parse_manifest(raw: str) -> RoutingManifest:
     return RoutingManifest.model_validate(sanitized)
 
 
-async def _call_nvidia(prompt: str) -> str:
-    api_key = os.getenv("NVIDIA_API_KEY", "").strip()
-    if not api_key or api_key == "your_nvidia_api_key_here":
-        raise RuntimeError("NVIDIA_API_KEY not configured")
-    model = (
-        (os.getenv("NVIDIA_MODEL") or DEFAULT_NVIDIA_MODEL).strip()
-        or DEFAULT_NVIDIA_MODEL
-    )
-    base_url = (
-        (os.getenv("NVIDIA_BASE_URL") or DEFAULT_NVIDIA_BASE_URL)
-        .strip()
-        .rstrip("/")
-        or DEFAULT_NVIDIA_BASE_URL
-    )
-    async with httpx.AsyncClient(timeout=DEFAULT_NVIDIA_TIMEOUT_S) as client:
-        resp = await client.post(
-            f"{base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.0,
-                "max_tokens": 256,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "response_format": {"type": "json_object"},
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    return data["choices"][0]["message"]["content"]
-
-
 async def _call_model(prompt: str) -> RoutingManifest:
-    """Race configured providers concurrently so one slow/5s call cannot
-    starve failover inside route_content's 3s wait_for budget."""
+    """Race configured Google-stack providers concurrently so one slow call
+    cannot starve failover inside route_content's 3s wait_for budget."""
     providers = (
         ("laya", _call_laya),
         ("gemini", _call_gemini),
-        ("nvidia", _call_nvidia),
     )
     tasks: dict[asyncio.Task[str], str] = {
         asyncio.create_task(caller(prompt)): name for name, caller in providers

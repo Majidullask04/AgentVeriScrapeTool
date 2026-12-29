@@ -147,7 +147,7 @@ Copy `backend/.env.example` → `backend/.env` and `frontend/.env.example` → `
 | `GEMINI_MODEL` | `veriscrape-api` | No | Default: `gemini-3.5-flash-lite` |
 | `GOOGLE_CLOUD_API_KEY` / `WEBRISK_API_KEY` | `veriscrape-api` | No | GCP key for Web Risk / Safe Browsing / Model Armor; optional checks skip cleanly when unset |
 | `MODEL_ARMOR_TEMPLATE_ID` | `veriscrape-api` | No | Optional Model Armor template resource (`projects/.../templates/...`) |
-| `NVIDIA_API_KEY` | `veriscrape-api` | No | Optional NVIDIA NIM key for A/B Compare & Gatekeeper race |
+| `ARENA_GEMINI_MODEL` | `veriscrape-api` | No | Optional Gemini model override for A/B Compare Arena |
 | `BLOOD_BROWSER_URL` | `veriscrape-api` | No | Internal/Cloud Run URL of isolated Blood Browser service (e.g. `http://blood-browser:9222`) |
 | `BLOOD_BROWSER_TOKEN` | Both | Recommended | Shared secret between `veriscrape-api` and `blood-browser` (sent as `Authorization: Bearer`) |
 | `BLOOD_BROWSER_TIMEOUT_S` | `veriscrape-api` | No | Blood Browser timeout in seconds (default `10`) |
