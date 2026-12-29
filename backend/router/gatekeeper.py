@@ -488,13 +488,14 @@ async def _call_laya(prompt: str) -> str:
 
 async def _call_gemini(prompt: str) -> str:
     from google.genai import types
+    from gemini_key_pool import get_gemini_key_pool
 
-    client = get_genai_client()
     model = (
         (os.getenv("GATEKEEPER_MODEL") or get_gemini_model()).strip()
         or get_gemini_model()
     )
-    try:
+
+    async def _invoke(client: Any) -> str:
         resp = await client.aio.models.generate_content(
             model=model,
             contents=prompt,
@@ -505,6 +506,13 @@ async def _call_gemini(prompt: str) -> str:
                 safety_settings=gemini_safety_settings(),
             ),
         )
+        ensure_not_safety_blocked(resp)
+        return getattr(resp, "text", "") or ""
+
+    try:
+        return await get_gemini_key_pool().execute_with_failover(
+            _invoke, operation_name="gatekeeper_route"
+        )
     except Exception as exc:
         if is_gemini_safety_block(exc):
             raise GeminiSafetyBlockedError(
@@ -513,8 +521,6 @@ async def _call_gemini(prompt: str) -> str:
                 category="jailbreak",
             ) from exc
         raise
-    ensure_not_safety_blocked(resp)
-    return getattr(resp, "text", "") or ""
 
 
 _MODEL_ROUTING_FIELDS = frozenset(

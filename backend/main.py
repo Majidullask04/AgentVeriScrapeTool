@@ -876,6 +876,8 @@ def _sanitize_trace_payload_for_stream(message: str) -> str:
 
 @app.get("/health")
 async def health():
+    from gemini_key_pool import get_gemini_key_pool
+
     return {
         "status": "ok",
         "service": "veriscrape-api",
@@ -883,6 +885,7 @@ async def health():
         "mcp_mounted": True,
         "mcp_auth_clients": len(_configured_mcp_tokens()),
         "in_process_mcp": _mcp_use_in_process(),
+        "gemini_pool": get_gemini_key_pool().status(),
     }
 
 

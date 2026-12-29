@@ -1722,7 +1722,7 @@ class TestAuditHardeningRegressions(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("VERISCRAPE_STAGE_TIMEOUT_S", None)
             self.assertGreaterEqual(orchestrator._stage_timeout_s(), 30.0)
-        self.assertGreaterEqual(verifier.CLAIM_VERIFY_CONCURRENCY, 4)
+        self.assertEqual(verifier.CLAIM_VERIFY_CONCURRENCY, 2)
         self.assertEqual(verifier.DEFAULT_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(router_gk.DEFAULT_GATEKEEPER_MODEL, "gemini-3.5-flash-lite")
 

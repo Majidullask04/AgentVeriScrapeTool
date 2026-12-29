@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import hashlib
@@ -310,11 +311,19 @@ def _resolve_claim_sources(
 
 
 def _get_client() -> genai.Client:
+    from gemini_key_pool import get_gemini_key_pool
+
     try:
         timeout_ms = int(os.getenv("GEMINI_TIMEOUT_MS", str(DEFAULT_TIMEOUT_MS)))
     except ValueError:
         timeout_ms = DEFAULT_TIMEOUT_MS
+    pool = get_gemini_key_pool()
+    if pool.has_keys():
+        return pool.get_client(timeout_ms=timeout_ms)
     return get_genai_client(timeout_ms=timeout_ms)
+
+
+_ORIGINAL_GET_CLIENT = _get_client
 
 
 def _get_model() -> str:
@@ -1336,7 +1345,16 @@ def _unverified_claim(claim_id: int, claim_text: str, exc: Exception) -> Verifie
     )
 
 
-CLAIM_VERIFY_CONCURRENCY = 5
+CLAIM_VERIFY_CONCURRENCY = 2
+GROUNDING_TASK_STAGGER_S = 0.15
+
+
+def _verifier_max_concurrency() -> int:
+    raw = os.getenv("VERIFIER_MAX_CONCURRENCY", str(CLAIM_VERIFY_CONCURRENCY))
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return CLAIM_VERIFY_CONCURRENCY
 
 
 async def run_verification_pipeline(
@@ -1351,13 +1369,30 @@ async def run_verification_pipeline(
     mode: str = "standard",
 ) -> TrustEnvelope:
     """Orchestrates Stage 3A (extract), Stage 3B (bounded verify), and Stage 4 (assemble)."""
-    client = _get_client()
+    from gemini_key_pool import get_gemini_key_pool
+
+    use_custom_client = _get_client is not _ORIGINAL_GET_CLIENT
+    pool = get_gemini_key_pool()
+    try:
+        timeout_ms = int(os.getenv("GEMINI_TIMEOUT_MS", str(DEFAULT_TIMEOUT_MS)))
+    except ValueError:
+        timeout_ms = DEFAULT_TIMEOUT_MS
     model = _get_model()
     extracted_claims: list[str] = []
 
+    async def _run_with_client(fn: Callable[[genai.Client], Awaitable[Any]], op: str) -> Any:
+        if use_custom_client or not pool.has_keys():
+            return await fn(_get_client())
+        return await pool.execute_with_failover(
+            fn, operation_name=op, timeout_ms=timeout_ms
+        )
+
     try:
         raw_claims = (
-            await extract_claims(client, model, cleaned_text, max_claims)
+            await _run_with_client(
+                lambda c: extract_claims(c, model, cleaned_text, max_claims),
+                "extract_claims",
+            )
             if cleaned_text.strip()
             else []
         )
@@ -1381,13 +1416,18 @@ async def run_verification_pipeline(
         # Preserve legacy per-claim concurrency when tests/embedders swap out
         # verify_single_claim directly; production uses batched grounded calls.
         if verify_single_claim is not _ORIGINAL_VERIFY_SINGLE_CLAIM:
-            sem = asyncio.Semaphore(CLAIM_VERIFY_CONCURRENCY)
+            sem = asyncio.Semaphore(_verifier_max_concurrency())
 
             async def _bounded_gemini_verify(idx: int, claim_text: str) -> VerifiedClaim:
+                if idx > 0 and GROUNDING_TASK_STAGGER_S > 0:
+                    await asyncio.sleep(idx * GROUNDING_TASK_STAGGER_S)
                 async with sem:
                     try:
-                        return await verify_single_claim(
-                            client, model, idx + 1, claim_text, trace_id=trace_id
+                        return await _run_with_client(
+                            lambda c: verify_single_claim(
+                                c, model, idx + 1, claim_text, trace_id=trace_id
+                            ),
+                            f"verify_single_claim#{idx + 1}",
                         )
                     except GroundingUnavailableError:
                         raise
@@ -1465,8 +1505,11 @@ async def run_verification_pipeline(
             )
 
         try:
-            verified_claims = await verify_claims_batched(
-                client, model, raw_claims, trace_id=trace_id, goal=goal
+            verified_claims = await _run_with_client(
+                lambda c: verify_claims_batched(
+                    c, model, raw_claims, trace_id=trace_id, goal=goal
+                ),
+                "verify_claims_batched",
             )
             return assemble_trust_envelope(
                 source_label,

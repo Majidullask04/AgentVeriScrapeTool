@@ -229,9 +229,11 @@ async def call_downstream_agent(
     user_prompt: str,
     force_provider: str | None = None,
 ) -> dict[str, Any]:
-    """Call Google Gemini via google-genai for the Arena downstream agent."""
+    """Call Google Gemini via GeminiKeyPool for the Arena downstream agent."""
+    from gemini_key_pool import get_gemini_key_pool
+
     start = time.perf_counter()
-    gemini_key = get_gemini_api_key()
+    pool = get_gemini_key_pool()
     gemini_model = (
         os.getenv("ARENA_GEMINI_MODEL")
         or os.getenv("GEMINI_MODEL")
@@ -239,9 +241,8 @@ async def call_downstream_agent(
         or DEFAULT_GEMINI_MODEL
     ).strip()
 
-    if gemini_key:
-        try:
-            gemini_client = get_genai_client()
+    if pool.has_keys() or get_gemini_api_key():
+        async def _invoke(gemini_client: Any) -> str:
             resp = await gemini_client.aio.models.generate_content(
                 model=gemini_model,
                 contents=f"{system_prompt}\n\n{user_prompt}",
@@ -255,6 +256,12 @@ async def call_downstream_agent(
             text = (getattr(resp, "text", None) or "").strip()
             if not text:
                 raise RuntimeError("Gemini returned an empty response.")
+            return text
+
+        try:
+            text = await pool.execute_with_failover(
+                _invoke, operation_name="arena_downstream_agent"
+            )
             return {
                 "provider": "google-gemini",
                 "model": gemini_model,

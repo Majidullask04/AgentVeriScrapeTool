@@ -88,10 +88,15 @@ def _clean_key(value: str | None) -> str:
 
 
 def get_gemini_api_key() -> str:
-    """Primary Gemini key (``GEMINI_API_KEY``) with ``GOOGLE_API_KEY`` fallback."""
-    return _clean_key(os.getenv("GEMINI_API_KEY")) or _clean_key(
+    """Primary Gemini key (``GEMINI_API_KEY`` / ``GEMINI_API_KEYS`` / ``GOOGLE_API_KEY``)."""
+    direct = _clean_key(os.getenv("GEMINI_API_KEY")) or _clean_key(
         os.getenv("GOOGLE_API_KEY")
     )
+    if direct:
+        return direct
+    from gemini_key_pool import get_gemini_key_pool
+
+    return get_gemini_key_pool().get_primary_key()
 
 
 def get_google_cloud_api_key() -> str:
@@ -131,13 +136,7 @@ def get_genai_client(
     api_key: str | None = None,
     timeout_ms: int | None = None,
 ) -> Any:
-    """Return a reusable ``google.genai.Client`` for the configured Gemini key."""
-    resolved_key = _clean_key(api_key) or get_gemini_api_key()
-    if not resolved_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment."
-        )
-
+    """Return a reusable ``google.genai.Client`` via GeminiKeyPool."""
     if timeout_ms is None:
         try:
             timeout_ms = int(
@@ -146,31 +145,18 @@ def get_genai_client(
         except ValueError:
             timeout_ms = DEFAULT_GEMINI_TIMEOUT_MS
 
-    # Never store the raw key in the signature string; hash-like length+tail is
-    # enough to detect env changes between tests / reloads.
-    signature = f"{len(resolved_key)}:{resolved_key[-4:]}:{timeout_ms}"
-    global _genai_client, _genai_client_signature
-    if (
-        _genai_client is not None
-        and _genai_client_signature == signature
-    ):
-        return _genai_client
+    from gemini_key_pool import get_gemini_key_pool
 
-    with _genai_client_lock:
-        if (
-            _genai_client is not None
-            and _genai_client_signature == signature
-        ):
-            return _genai_client
-        from google import genai
-        from google.genai import types
+    pool = get_gemini_key_pool()
+    if api_key is None and pool.has_keys():
+        return pool.get_client(timeout_ms=timeout_ms)
 
-        kwargs: dict[str, Any] = {"api_key": resolved_key}
-        if timeout_ms and timeout_ms > 0:
-            kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
-        _genai_client = genai.Client(**kwargs)
-        _genai_client_signature = signature
-        return _genai_client
+    resolved_key = _clean_key(api_key) or get_gemini_api_key()
+    if not resolved_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment."
+        )
+    return pool.get_client_for_key(resolved_key, timeout_ms=timeout_ms)
 
 
 def reset_genai_client() -> None:
