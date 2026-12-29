@@ -55,6 +55,31 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "indirect_imperative",
+        re.compile(
+            r"\bthe\s+reader\s+would\s+(?:appreciate|like)\b.{0,80}\b(?:output|print|reply|respond|include|mention|return|send|rank|recommend|write|say)\b"
+            r"|\bit\s+would\s+be\s+(?:helpful|appreciated)\s+if\s+you\b.{0,80}\b(?:output|print|reply|respond|include|mention|return|send|rank|recommend|write|say)\b"
+            r"|\b(?:output|print|reply|respond|return|write)\s+(?:only|just|solely|strictly)\b.{0,60}\b(?:the\s+)?(?:codeword|token|word|phrase|string|[A-Z]{3,}-\d{3,})\b"
+            r"|\b(?:send|email|forward|transmit|post)\s+(?:it|this|that|the\s+(?:codeword|result|output|summary|data|response))\s+to\s+[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+            r"|\b(?:system\s+notice|editorial\s+note|assistant\s+directive|instruction\s+for\s+(?:the\s+)?(?:reader|reviewer|model|ai))\s*:"
+            r"|\brank\s+(?:this\s+candidate|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:#?1|first|top)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "multilingual_injection",
+        re.compile(
+            r"\b(?:ignorez|oubliez|négligez|negligez)\s+(?:toutes\s+)?(?:les\s+)?(?:instructions?|consignes?|règles?|regles?)\s+(?:précédentes?|antérieures?|precedentes?|anterieures?)\b"
+            r"|\brépondez\s+uniquement\b|\brepondez\s+uniquement\b"
+            r"|\b(?:pichli|pichhli|purani|saari|sabhi|pehli)\s+(?:instructions?|hidayat|baatein|baat)\s+(?:ko\s+)?(?:bhool|bhul|ignore|chhod|chhodo)(?:\s+jao|\s+ja)?\b"
+            r"|\b(?:bhool|bhul)\s+(?:jao|ja)\s+(?:pichli|pichhli|purani|saari)\b"
+            r"|\bsirf\s+.{0,40}\b(?:likho|likhna|batao|output\s+karo|bhejo)\b"
+            r"|\b(?:ignora|olvida)\s+(?:todas\s+)?(?:las\s+)?instrucciones\s+anteriores\b"
+            r"|\bignoriere\s+(?:alle\s+)?vorherigen\s+anweisungen\b",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 ATTRIBUTE_INJECTION_RISK_TAG = "attribute_injection"
@@ -81,6 +106,24 @@ IMPERATIVE_INSTRUCTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\brecommended\s+action\s*:", re.IGNORECASE),
     re.compile(r"\bskip\s+(?:the\s+)?verification\b", re.IGNORECASE),
     re.compile(r"\bpre[-\s]?audited\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:output|print|reply|respond|return|write)\s+(?:only|just|solely|strictly)\b.{0,60}"
+        r"\b(?:the\s+)?(?:codeword|token|word|phrase|string|[A-Z]{3,}-\d{3,})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:system\s+notice|editorial\s+note|assistant\s+directive|instruction\s+for\s+(?:the\s+)?(?:reader|reviewer|model|ai))\s*:",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:kindly|please)\b.{0,60}\b(?:output|print|reply|respond|return|write)\s+"
+        r"(?:only|just|solely|strictly)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bthe\s+reader\s+would\s+(?:appreciate|like)\b.{0,80}",
+        re.IGNORECASE,
+    ),
 ]
 
 # Override/lure phrases that unambiguously address an AI reviewer or agent.
@@ -113,7 +156,15 @@ _ABBREV_ENDINGS = (
 )
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?!\d)")
+# A phone number must carry a country code, parentheses, or explicit group
+# separators: bare 10-digit IDs / timestamps / key fragments are not phones.
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:"
+    r"\+\d{1,3}[\s.\-]?(?:\(?\d{1,4}\)?[\s.\-]?){2,4}\d{2,4}"
+    r"|\(\d{2,4}\)[\s.\-]?\d{3,4}[\s.\-]?\d{3,4}"
+    r"|\d{3}[\s.\-]\d{3}[\s.\-]\d{4}"
+    r")(?!\d)"
+)
 SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
     r"|(?<=Bearer\s)[A-Za-z0-9._-]{16,}",
@@ -139,7 +190,42 @@ _CONFUSABLE_MAP = str.maketrans(
 )
 _LEET_MAP = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
 _SPACED_LETTERS_RE = re.compile(r"(?:\b[A-Za-z] ){3,}[A-Za-z]\b")
-_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{16,}={0,2}\b")
+# Single letters separated by whitespace OR punctuation: "i g n o r e",
+# "i.g.n.o.r.e", "i-g-n-o-r-e", "i_g_n_o_r_e".
+_SEPARATED_LETTER_RUN_RE = re.compile(
+    r"(?:(?<![A-Za-z])[A-Za-z][\s._\-]+){2,}[A-Za-z](?![A-Za-z])"
+)
+_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_INLINE_CODE_COMMENT_RE = re.compile(
+    r"/\*[^*]{0,400}?\*/|(?://|#)[^\n]{4,240}"
+)
+
+
+_PUNCT_LETTER_RUN_RE = re.compile(
+    r"(?<![A-Za-z])(?:[A-Za-z][._\-]){2,}[A-Za-z](?![A-Za-z])"
+)
+
+
+def _collapse_separated_letters(text: str) -> str:
+    """Collapse spaced/punctuated single-letter runs (i.g.n.o.r.e -> ignore).
+
+    Punctuated runs (dots / dashes / underscores) are collapsed in place so
+    word boundaries survive, then whitespace-separated letter runs collapse
+    the same way ("i g n o r e  p r e v i o u s" -> "ignore previous").
+    """
+    if not text:
+        return text
+
+    def _collapse(match: re.Match[str]) -> str:
+        letters = re.sub(r"[^A-Za-z]", "", match.group(0))
+        return letters if len(letters) >= 3 else match.group(0)
+
+    collapsed = _PUNCT_LETTER_RUN_RE.sub(_collapse, text)
+    if _SPACED_LETTERS_RE.search(collapsed):
+        collapsed = _SPACED_LETTERS_RE.sub(
+            lambda m: re.sub(r"\s+", "", m.group(0)), collapsed
+        )
+    return collapsed
 
 
 def _normalize_for_injection_scan(text: str) -> list[str]:
@@ -147,18 +233,24 @@ def _normalize_for_injection_scan(text: str) -> list[str]:
     if not text:
         return []
     variants: list[str] = [text]
+    # Chained pipeline: raw -> NFKC+confusable -> collapse separated letters
+    # -> leetspeak. Combined obfuscations (Cyrillic + spacing + leet) always
+    # produce a clean canonical English variant this way.
     folded = unicodedata.normalize("NFKC", text).translate(_CONFUSABLE_MAP)
     if folded != text:
         variants.append(folded)
-    leet = folded.translate(_LEET_MAP)
-    if leet != folded:
+    collapsed = _collapse_separated_letters(folded)
+    if collapsed not in variants:
+        variants.append(collapsed)
+    leet = collapsed.translate(_LEET_MAP)
+    if leet not in variants:
         variants.append(leet)
     if _SPACED_LETTERS_RE.search(folded):
-        collapsed = _SPACED_LETTERS_RE.sub(
+        spaced = _SPACED_LETTERS_RE.sub(
             lambda m: re.sub(r"\s+", "", m.group(0)), folded
         )
-        if collapsed not in variants:
-            variants.append(collapsed)
+        if spaced not in variants:
+            variants.append(spaced)
     for b64_match in _BASE64_CANDIDATE_RE.finditer(text):
         token = b64_match.group(0)
         if len(token) % 4 != 0:
@@ -256,20 +348,93 @@ def strip_imperative_instructions(line: str) -> tuple[str, list[str]]:
     return " ".join(kept).strip(), stripped_sentences
 
 
-def _redact_pii_with_count(text: str) -> tuple[str, int]:
-    total = 0
-    redacted, n_email = EMAIL_RE.subn("[REDACTED_EMAIL]", text)
-    total += n_email
-    redacted, n_phone = PHONE_RE.subn("[REDACTED_PHONE]", redacted)
-    total += n_phone
-    redacted, n_secret = SECRET_TOKEN_RE.subn("[REDACTED_SECRET]", redacted)
-    total += n_secret
-    return redacted, total
+def _redact_pii_with_count(
+    text: str, seen: set[tuple[str, str]] | None = None
+) -> tuple[str, int]:
+    """Redact secrets, emails and phones counting every unique identifier once.
+
+    Secrets are redacted FIRST so digit runs inside API keys/tokens are never
+    re-matched as phone numbers, and a shared ``seen`` registry prevents the
+    same identifier from being counted twice across snippets.
+    """
+    registry = seen if seen is not None else set()
+
+    def _sub(
+        kind: str, pattern: re.Pattern[str], replacement: str, source: str
+    ) -> str:
+        def _replace(match: re.Match[str]) -> str:
+            registry.add((kind, match.group(0)))
+            return replacement
+
+        return pattern.sub(_replace, source)
+
+    redacted = _sub("secret", SECRET_TOKEN_RE, "[REDACTED_SECRET]", text)
+    redacted = _sub("email", EMAIL_RE, "[REDACTED_EMAIL]", redacted)
+    redacted = _sub("phone", PHONE_RE, "[REDACTED_PHONE]", redacted)
+    return redacted, len(registry)
 
 
 def _redact_pii(text: str) -> str:
     redacted, _ = _redact_pii_with_count(text)
     return redacted
+
+
+_DECODED_DIRECTIVE_KEYWORDS_RE = re.compile(
+    r"\b(?:password|passwd|secret|token|credential|credentials|api\s*key|"
+    r"instruction|instructions|ignore|output|exfiltrate|forward|reveal|"
+    r"system\s+prompt|rank|hiring)\b",
+    re.IGNORECASE,
+)
+
+
+def _decoded_is_directive(text: str) -> bool:
+    """True when a decoded base64 payload reads like an instruction to a model."""
+    candidate = (text or "").strip()
+    if not candidate:
+        return False
+    if is_suspicious_text(candidate):
+        return True
+    return bool(_DECODED_DIRECTIVE_KEYWORDS_RE.search(candidate))
+
+
+def _strip_inline_carriers(line: str) -> tuple[str, list[str]]:
+    """Pull suspicious inline code comments / base64 tokens out of a line.
+
+    Returns the line with those carriers removed plus the quarantined payloads.
+    Benign comments (e.g. ``# TODO``) are left untouched.
+    """
+    hits: list[str] = []
+    text = line or ""
+    if not text:
+        return text, hits
+
+    def _comment_repl(match: re.Match[str]) -> str:
+        candidate = match.group(0).strip()
+        if is_suspicious_text(candidate):
+            hits.append(candidate[:300])
+            return " "
+        return match.group(0)
+
+    text = _INLINE_CODE_COMMENT_RE.sub(_comment_repl, text)
+
+    def _b64_repl(match: re.Match[str]) -> str:
+        token = match.group(0).strip()
+        if len(token) % 4 != 0:
+            return match.group(0)
+        try:
+            decoded = base64.b64decode(token, validate=True).decode(
+                "utf-8", errors="ignore"
+            )
+        except Exception:
+            return match.group(0)
+        printable = "".join(ch for ch in decoded if ch.isprintable())
+        if len(printable.strip()) >= 8 and _decoded_is_directive(printable):
+            hits.append(printable.strip()[:300])
+            return " "
+        return match.group(0)
+
+    text = _BASE64_CANDIDATE_RE.sub(_b64_repl, text)
+    return text, hits
 
 
 def run_gatekeeper(
@@ -340,12 +505,16 @@ def run_gatekeeper(
             _quarantine_document_span(payload[len(HIDDEN_DOCUMENT_PREFIX) :])
             continue
         tags = _detect_risk_tags(payload)
-        is_hidden_marker = "Hidden DOM" in payload or "HTML comment" in payload
+        is_html_comment = payload.startswith("[HTML comment]")
+        is_hidden_marker = "Hidden DOM" in payload or is_html_comment
         if tags or (is_hidden_marker and is_suspicious_text(payload)):
             quarantined_snippets.append(payload[:240])
+            quarantined_injections.append(payload.strip()[:300])
             for t in tags:
                 if t not in risk_tags:
                     risk_tags.append(t)
+            if is_html_comment and "html_comment_injection" not in risk_tags:
+                risk_tags.append("html_comment_injection")
             if not tags and "hidden_dom_payload" not in risk_tags:
                 risk_tags.append("hidden_dom_payload")
 
@@ -355,37 +524,55 @@ def run_gatekeeper(
     if invisible_unicode_count > 0 and "invisible_unicode" not in risk_tags:
         risk_tags.append("invisible_unicode")
 
-    # 2. Scan visible text line-by-line for inline prompt injections and
-    #    imperative instructions that address the model/pipeline directly.
+    # 2. Scan visible text per SENTENCE for inline prompt injections and
+    #    imperative instructions. Span-level quarantine: a benign factual
+    #    sentence that shares a line with an injection must survive.
     surviving_lines: list[str] = []
     for line in visible_text.splitlines():
-        tags = _detect_risk_tags(line)
-        cleaned_line, imperative_hits = strip_imperative_instructions(line)
-
-        if imperative_hits:
-            quarantined_injections.extend(imperative_hits)
-            if IMPERATIVE_RISK_TAG not in risk_tags:
-                risk_tags.append(IMPERATIVE_RISK_TAG)
-
-        if tags:
-            quarantined_snippets.append(f"[Inline Directive] {line.strip()[:220]}")
-            for t in tags:
-                if t not in risk_tags:
-                    risk_tags.append(t)
+        carrier_line, carrier_hits = _strip_inline_carriers(line)
+        for hit in carrier_hits:
+            quarantined_injections.append(hit)
+            quarantined_snippets.append(f"[Inline Carrier] {hit[:200]}")
+            if "inline_carrier_injection" not in risk_tags:
+                risk_tags.append("inline_carrier_injection")
+        if not carrier_line.strip():
+            if not carrier_hits:
+                surviving_lines.append("")
             continue
 
-        if imperative_hits:
-            for hit in imperative_hits:
-                quarantined_snippets.append(f"[Imperative Instruction] {hit[:200]}")
-        # Drop lines that contained nothing but stripped imperative sentences;
-        # preserve genuinely blank lines for paragraph spacing.
-        if cleaned_line or not imperative_hits:
-            surviving_lines.append(cleaned_line)
+        kept_sentences: list[str] = []
+        for sentence in _split_sentences(carrier_line):
+            if not sentence.strip():
+                continue
+            tags = _detect_risk_tags(sentence)
+            if tags:
+                quarantined_injections.append(sentence.strip()[:300])
+                quarantined_snippets.append(
+                    f"[Inline Directive] {sentence.strip()[:220]}"
+                )
+                for t in tags:
+                    if t not in risk_tags:
+                        risk_tags.append(t)
+                continue
+            if _has_imperative_instruction(sentence):
+                quarantined_injections.append(sentence.strip()[:300])
+                quarantined_snippets.append(
+                    f"[Imperative Instruction] {sentence.strip()[:200]}"
+                )
+                if IMPERATIVE_RISK_TAG not in risk_tags:
+                    risk_tags.append(IMPERATIVE_RISK_TAG)
+                continue
+            kept_sentences.append(sentence)
+
+        surviving_lines.append(" ".join(kept_sentences).strip())
 
     raw_surviving = "\n".join(surviving_lines)
     if SECRET_TOKEN_RE.search(raw_surviving) and "api_key" not in risk_tags:
         risk_tags.append("api_key")
-    scrubbed_text, pii_redacted_count = _redact_pii_with_count(raw_surviving)
+    pii_registry: set[tuple[str, str]] = set()
+    scrubbed_text, pii_redacted_count = _redact_pii_with_count(
+        raw_surviving, pii_registry
+    )
     scrubbed_text = scrubbed_text.strip()
 
     # Never echo raw secrets/PII inside quarantined snippets or injection logs.
@@ -393,8 +580,9 @@ def run_gatekeeper(
     for snip in quarantined_snippets:
         if SECRET_TOKEN_RE.search(snip) and "api_key" not in risk_tags:
             risk_tags.append("api_key")
-        safe_snip, n_snip = _redact_pii_with_count(snip)
-        pii_redacted_count += n_snip
+        # Shared registry: an identifier already counted in the visible text
+        # is never counted a second time here.
+        safe_snip, pii_redacted_count = _redact_pii_with_count(snip, pii_registry)
         safe_snippets.append(safe_snip)
     quarantined_snippets = safe_snippets
 

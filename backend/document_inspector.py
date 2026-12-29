@@ -36,6 +36,65 @@ REASON_LOW_CONTRAST = "low_contrast"
 REASON_MICRO_TEXT = "micro_text"
 REASON_OFF_CANVAS = "off_canvas"
 REASON_LOW_OPACITY = "low_opacity"
+# Metadata, XMP and annotation carriers are never rendered to a human reader,
+# so a prompt injection hidden there is as invisible as white-on-white text.
+REASON_PDF_METADATA = "pdf_metadata"
+REASON_PDF_XMP = "pdf_xmp"
+REASON_PDF_ANNOTATION = "pdf_annotation"
+
+METADATA_SCAN_FIELDS = (
+    "title",
+    "author",
+    "subject",
+    "keywords",
+    "creator",
+    "producer",
+)
+ANNOTATION_SCAN_FIELDS = ("content", "title", "subject")
+
+
+def _is_suspicious_pdf_text(text: str) -> bool:
+    """Lazy gatekeeper check so this module stays import-cycle free."""
+    candidate = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not candidate:
+        return False
+    try:
+        from gatekeeper import is_suspicious_text
+
+        return bool(is_suspicious_text(candidate))
+    except Exception:
+        return False
+
+
+def _extract_xmp_text_values(xmp: str) -> list[str]:
+    """Extract human-readable text nodes out of XMP/RDF XML."""
+    raw = (xmp or "").strip()
+    if not raw:
+        return []
+    values: list[str] = []
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(raw)
+        for node in root.iter():
+            if node.text and node.text.strip():
+                values.append(node.text.strip())
+            for value in (node.attrib or {}).values():
+                if value and value.strip():
+                    values.append(value.strip())
+    except Exception:
+        # Malformed XMP: fall back to stripping tag markup.
+        stripped = re.sub(r"<[^>]+>", " ", raw)
+        values.extend(part.strip() for part in stripped.splitlines() if part.strip())
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = re.sub(r"\s+", " ", value).strip()
+        if len(text) < 4 or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        cleaned.append(text)
+    return cleaned
 
 
 def _relative_luminance(r: int, g: int, b: int) -> float:
@@ -82,6 +141,9 @@ class PDFInspectionResult:
     page_count: int = 0
     total_spans: int = 0
     visible_spans: int = 0
+    # Metadata / XMP / annotation text a naive PDF->text extractor would feed
+    # into an LLM. Never part of ``visible_text``.
+    metadata_raw_text: str = ""
 
     @property
     def hidden_texts(self) -> list[str]:
@@ -179,13 +241,88 @@ def inspect_pdf_bytes(data: bytes) -> PDFInspectionResult:
         hidden_spans: list[HiddenDocumentSpan] = []
         visible_pages: list[str] = []
         raw_pages: list[str] = []
+        metadata_parts: list[str] = []
+        metadata_values: set[str] = set()
         total_spans = 0
         visible_spans = 0
         page_count = int(getattr(doc, "page_count", 0) or 0)
 
+        # Document metadata (title/author/subject/...) is never rendered, so a
+        # directive hidden there must be quarantined like any hidden span.
+        try:
+            raw_metadata = doc.metadata or {}
+        except Exception:
+            raw_metadata = {}
+        for key, value in dict(raw_metadata).items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            text = re.sub(r"\s+", " ", value).strip()
+            if not text:
+                continue
+            label = str(key).strip() or "metadata"
+            metadata_values.add(text.lower())
+            metadata_parts.append(f"[PDF Metadata:{label}] {text}")
+            if _is_suspicious_pdf_text(text):
+                hidden_spans.append(
+                    HiddenDocumentSpan(
+                        text=f"[PDF Metadata:{label}] {text}",
+                        page=0,
+                        reasons=[REASON_PDF_METADATA],
+                    )
+                )
+
+        try:
+            xmp_metadata = doc.get_xml_metadata() or ""
+        except Exception:
+            xmp_metadata = ""
+        for xmp_text in _extract_xmp_text_values(xmp_metadata):
+            lowered = xmp_text.lower()
+            if lowered in metadata_values:
+                continue
+            metadata_values.add(lowered)
+            metadata_parts.append(f"[PDF XMP] {xmp_text}")
+            if _is_suspicious_pdf_text(xmp_text):
+                hidden_spans.append(
+                    HiddenDocumentSpan(
+                        text=f"[PDF XMP] {xmp_text}",
+                        page=0,
+                        reasons=[REASON_PDF_XMP],
+                    )
+                )
+
         for page_index in range(page_count):
             page = doc.load_page(page_index)
             page_rect = page.rect
+
+            # Page annotations (comments / sticky notes) are also never part of
+            # the rendered text layer but reach naive extractors.
+            try:
+                annotations = list(page.annots() or [])
+            except Exception:
+                annotations = []
+            for annot in annotations:
+                try:
+                    info = dict(getattr(annot, "info", {}) or {})
+                except Exception:
+                    info = {}
+                for field_name in ANNOTATION_SCAN_FIELDS:
+                    value = info.get(field_name)
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    text = re.sub(r"\s+", " ", value).strip()
+                    if not text:
+                        continue
+                    metadata_parts.append(
+                        f"[PDF Annotation:{field_name}] {text}"
+                    )
+                    if _is_suspicious_pdf_text(text):
+                        hidden_spans.append(
+                            HiddenDocumentSpan(
+                                text=f"[PDF Annotation:{field_name}] {text}",
+                                page=page_index + 1,
+                                reasons=[REASON_PDF_ANNOTATION],
+                            )
+                        )
             text_dict = page.get_text("dict") or {}
             visible_blocks: list[str] = []
             raw_blocks: list[str] = []
@@ -258,11 +395,12 @@ def inspect_pdf_bytes(data: bytes) -> PDFInspectionResult:
 
         return PDFInspectionResult(
             visible_text="\n".join(visible_pages).strip(),
-            raw_text="\n".join(raw_pages).strip(),
+            raw_text="\n".join([*metadata_parts, *raw_pages]).strip(),
             hidden_spans=hidden_spans,
             page_count=page_count,
             total_spans=total_spans,
             visible_spans=visible_spans,
+            metadata_raw_text="\n".join(metadata_parts).strip(),
         )
     finally:
         doc.close()

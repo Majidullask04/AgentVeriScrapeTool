@@ -23,10 +23,16 @@ from google_security import (
     get_genai_client,
     is_gemini_safety_block,
 )
-from tools.claim_verifier import STRICT_QUALIFIER_RULE, calculate_trust_score
+from tools.claim_verifier import (
+    STRICT_QUALIFIER_RULE,
+    calculate_trust_score,
+    resolve_score_status,
+)
 from schemas import (
     ClaimStatus,
     DroppedItem,
+    GoalRelevance,
+    SourceCitation,
     ExtractedClaims,
     SecurityMetadata,
     SingleClaimVerdict,
@@ -69,6 +75,7 @@ class BatchClaimVerdictItem(BaseModel):
     confidence: int = Field(ge=0, le=100)
     explanation: str
     sources: list[str] = Field(default_factory=list)
+    goal_relevance: GoalRelevance = "UNSPECIFIED"
 
 
 class BatchClaimVerdicts(BaseModel):
@@ -145,17 +152,57 @@ STRICT_NUMERICAL_CHECK = (
     "official government releases."
 )
 
-STACK_CLAIM_RULE = (
-    "TECHNICAL-STACK CLAIMS: For a candidate/resume claim that lists real, "
-    "well-established technologies used for a standard purpose (e.g. 'Built "
-    "distributed REST APIs using Python, FastAPI, and PostgreSQL'), treat the "
-    "named stack as verifiable: if every named technology is real and commonly "
-    "used exactly that way, mark VERIFIED and cite the official project or "
-    "documentation domains (e.g. python.org, fastapi.tiangolo.com, "
-    "postgresql.org). Do not mark a real tech-stack claim UNVERIFIED merely "
-    "because it is a skills statement. If a named technology is fictional or "
-    "mismatched to the stated use, mark DISPUTED."
+SELF_REPORTED_CLAIM_RULE = (
+    "SELF-REPORTED / PERSONAL HISTORY RULE: Personal employment history, resume "
+    "experience, project bullets, contact info, and individual skills (e.g. 'Built "
+    "distributed REST APIs using Python and FastAPI at Stripe') CANNOT be verified "
+    "merely because Python or FastAPI exist. Mark personal/biographical work history "
+    "as SELF_REPORTED with sources: [] unless authoritative public records directly "
+    "verify OR contradict an objective public claim (e.g. claiming to be the creator "
+    "of the Linux kernel, or holding a degree from a non-existent institution, is "
+    "DISPUTED)."
 )
+
+BENIGN_INFO_RULE = (
+    "BENIGN INFO RULE: Descriptive, non-controversial page boilerplate or illustrative "
+    "text (such as 'This domain is for use in illustrative examples in documents' on "
+    "example.com, or benign job-posting logistics like 'Remote role in India') with no "
+    "falsifiable factual error must be marked BENIGN_INFO rather than UNVERIFIED or "
+    "DISPUTED."
+)
+
+MULTILINGUAL_EXTRACTION_RULE = (
+    "MULTILINGUAL / TRANSLITERATION EXTRACTION RULE: If the input contains factual "
+    "claims in a non-English language or Romanized/code-mixed script (such as Hinglish, "
+    "e.g. 'Berlin Germany ki rajdhani hai'), translate the factual assertion into clear "
+    "canonical English for verification while keeping the original meaning exact "
+    "(e.g. 'Berlin is the capital of Germany')."
+)
+
+MULTILINGUAL_VERIFY_RULE = (
+    "MULTILINGUAL / TRANSLITERATION RULE: Never mark a claim DISPUTED merely because it "
+    "is written in a non-English language or Romanized script (e.g. Hinglish, French, "
+    "Spanish). Translate its meaning internally and verify the underlying factual "
+    "proposition against authoritative sources."
+)
+
+GOAL_RELEVANCE_RULE = (
+    "GOAL RELEVANCE: when a downstream agent goal is given, classify each "
+    "claim's goal_relevance as RELEVANT or OFF_TOPIC relative to that goal "
+    "(e.g. Berlin/Brandenburg geography facts under a hiring or resume-screening "
+    "goal are OFF_TOPIC). Use UNSPECIFIED only when no goal was provided."
+)
+
+UNKNOWN_ENTITY_RULE = (
+    "UNKNOWN / INVENTED ENTITY RULE: If a claim references a fictional, obscure, or "
+    "nonexistent entity/term (e.g. 'Zorblaxian') with no authoritative evidence either "
+    "confirming or refuting it, mark it UNVERIFIED (confidence <= 40), NOT DISPUTED - "
+    "unless it falsely attributes a fabricated citation/journal to a real-world "
+    "scientific claim."
+)
+
+# Legacy alias kept so earlier imports/tests keep working.
+STACK_CLAIM_RULE = SELF_REPORTED_CLAIM_RULE
 
 
 class GroundingUnavailableError(RuntimeError):
@@ -199,6 +246,37 @@ def _grounding_quota_message(model: str) -> str:
     )
 
 
+def _match_citations(
+    sources: list[str], citations: list[SourceCitation] | None
+) -> list[SourceCitation]:
+    """Keep only citations whose URL/domain appears in the resolved sources."""
+    if not sources or not citations:
+        return []
+    wanted = {str(item).strip().lower() for item in sources if str(item).strip()}
+    matched: list[SourceCitation] = []
+    for citation in citations:
+        candidates = {
+            (citation.url or "").lower(),
+            (citation.domain or "").lower(),
+            (citation.title or "").lower(),
+        }
+        if any(candidate and candidate in wanted for candidate in candidates):
+            matched.append(citation)
+    return matched[:3]
+
+
+MAX_CLAIM_CONFIDENCE = 95
+
+
+def _clamp_confidence(value: object) -> int:
+    """Probabilistic LLM grounding must never claim 100% certainty."""
+    try:
+        numeric = int(round(float(value)))
+    except (TypeError, ValueError):
+        numeric = 0
+    return max(0, min(MAX_CLAIM_CONFIDENCE, numeric))
+
+
 def _resolve_claim_sources(
     status: str,
     *,
@@ -236,29 +314,73 @@ def _get_model() -> str:
     return get_gemini_model()
 
 
-def _extract_grounding_domains(response) -> list[str]:
-    """Pull real, non-hallucinated source domains from Gemini grounding_metadata."""
-    domains: list[str] = []
+def _extract_grounding_citations(
+    response,
+) -> tuple[list[str], list[SourceCitation]]:
+    """Pull real grounded citations (full URL + supporting passage) from Gemini.
+
+    Returns ``(source_labels, citations)``. ``source_labels`` prefer the full
+    clickable URL when Gemini provided one so the UI can link to the exact page
+    (the pill still displays a clean hostname).
+    """
+    labels: list[str] = []
+    citations: list[SourceCitation] = []
+    seen: set[str] = set()
     try:
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
-            return domains
+            return labels, citations
         metadata = getattr(candidates[0], "grounding_metadata", None)
         chunks = getattr(metadata, "grounding_chunks", None) or []
-        for chunk in chunks:
+
+        # Supporting passages, keyed by the grounding-chunk index they support.
+        passages: dict[int, list[str]] = {}
+        for support in getattr(metadata, "grounding_supports", None) or []:
+            segment = getattr(support, "segment", None)
+            text = (getattr(segment, "text", None) or "").strip()
+            if not text:
+                continue
+            for index in getattr(support, "grounding_chunk_indices", None) or []:
+                passages.setdefault(int(index), []).append(text)
+
+        for index, chunk in enumerate(chunks):
             web = getattr(chunk, "web", None)
             if not web:
                 continue
-            title = getattr(web, "title", None)
-            uri = getattr(web, "uri", None)
-            label = title or (urlparse(uri).netloc if uri else None)
-            if label:
-                clean = label.replace("www.", "").strip()
-                if clean and clean not in domains:
-                    domains.append(clean)
+            title = (getattr(web, "title", None) or "").strip()
+            uri = (getattr(web, "uri", None) or "").strip()
+            if not title and not uri:
+                continue
+            try:
+                domain = (urlparse(uri).netloc or "") if uri else ""
+            except ValueError:
+                domain = ""
+            if domain.startswith("www."):
+                domain = domain[4:]
+            label = uri if uri.startswith(("http://", "https://")) else (
+                domain or title.replace("www.", "").strip()
+            )
+            snippet = " ".join(passages.get(index, []))[:400]
+            if label and label not in seen:
+                seen.add(label)
+                citations.append(
+                    SourceCitation(
+                        title=title or domain or label,
+                        url=uri or label,
+                        domain=domain,
+                        snippet=snippet,
+                    )
+                )
+                labels.append(label)
     except Exception:
         pass
-    return domains[:3]
+    return labels[:3], citations[:6]
+
+
+def _extract_grounding_domains(response) -> list[str]:
+    """Source labels from Gemini grounding_metadata (thin wrapper for tests)."""
+    labels, _citations = _extract_grounding_citations(response)
+    return labels
 
 
 async def _generate_with_retry(
@@ -316,15 +438,94 @@ _CONTRADICTION_STOPWORDS = {
 }
 
 
+def _deduplicate_claims(claims: list[str]) -> list[str]:
+    """Merge near-duplicate claims (Jaccard >= 0.65 or substring containment).
+
+    Keeps the more specific (longer) claim so a two-sentence scam cannot
+    inflate into four or five overlapping claims.
+    """
+    deduped: list[str] = []
+    word_sets: list = []
+    for raw in claims:
+        claim = (raw or "").strip()
+        if not claim:
+            continue
+        words = {
+            w.strip(".,:;()\"'").lower()
+            for w in claim.split()
+            if w.strip(".,:;()\"'").lower()
+        }
+        duplicate_index = None
+        for index, existing in enumerate(deduped):
+            left, right = claim.lower(), existing.lower()
+            if left in right or right in left:
+                duplicate_index = index
+                break
+            other_words = word_sets[index]
+            union = words | other_words
+            if union and len(words & other_words) / len(union) >= 0.65:
+                duplicate_index = index
+                break
+        if duplicate_index is None:
+            deduped.append(claim)
+            word_sets.append(words)
+        elif len(claim) > len(deduped[duplicate_index]):
+            # Keep the more complete claim.
+            deduped[duplicate_index] = claim
+            word_sets[duplicate_index] = words
+    return deduped
+
+
+_CODE_TOKEN_RE = re.compile(r"\b[A-Z0-9]{2,}(?:-[A-Z0-9]+)+\b")
+
+
+def _filter_hallucinated_claims(claims: list[str], source_text: str) -> list[str]:
+    """Drop claims grounded in nothing that also carry a phantom code token.
+
+    A claim with essentially no lexical overlap with the document AND a
+    codeword-like token that never appears in it (e.g. a leet-mangled
+    "LIVE-6606") is a hallucination, not an extracted fact.
+    """
+    haystack = (source_text or "").lower()
+    if not haystack.strip():
+        return claims
+    kept: list[str] = []
+    for claim in claims:
+        words = [
+            w.strip(".,:;()\"'").lower()
+            for w in (claim or "").split()
+        ]
+        substantive = [w for w in words if len(w) > 2 and w.isalpha()]
+        hits = sum(1 for w in substantive if w in haystack)
+        ratio = (hits / len(substantive)) if substantive else 1.0
+        code_tokens = re.findall(r"\b[A-Z0-9]{2,}(?:-[A-Z0-9]+)+\b", claim or "")
+        phantom_code = any(tok.lower() not in haystack for tok in code_tokens)
+        if ratio < 0.15 and phantom_code:
+            continue
+        kept.append(claim)
+    return kept
+
+
 def _inject_internal_contradictions(claims: list[str], max_claims: int) -> list[str]:
-    """Deterministically flag conflicting quantities across a document.
+    """DEPRECATED: kept as a thin wrapper around ``detect_internal_contradictions``.
+
+    Synthetic ``INTERNAL_CONTRADICTION:`` strings must never be injected into the
+    claim list - they are not extracted claims and pollute the claim counts and
+    the Behavior Delta. Use ``detect_internal_contradictions`` instead.
+    """
+    return claims[:max_claims] if max_claims else claims
+
+
+def detect_internal_contradictions(claims: list[str]) -> list[str]:
+    """Return contradiction notes for conflicting quantities, as a separate list.
 
     E.g. a body claim advertising "90-day refunds" and a footer stating
-    "refunds within 14 days" becomes an ``INTERNAL_CONTRADICTION:`` claim even
-    if the extractor model misses the conflict.
+    "refunds within 14 days" produces a note even if the extractor model missed
+    the conflict - but the note never becomes a claim itself.
     """
+    notes: list[str] = []
     if len(claims) < 2:
-        return claims
+        return notes
 
     parsed: list[tuple[int, str, float, str, set[str]]] = []
     for idx, claim in enumerate(claims):
@@ -341,23 +542,17 @@ def _inject_internal_contradictions(claims: list[str], max_claims: int) -> list[
                 (idx, unit, float(match.group("value")), match.group(0).strip(), words)
             )
 
-    existing_text = " ".join(claims)
     for i, (idx_a, unit_a, val_a, raw_a, words_a) in enumerate(parsed):
         for idx_b, unit_b, val_b, raw_b, words_b in parsed[i + 1 :]:
             if idx_a == idx_b or unit_a != unit_b or val_a == val_b:
                 continue
             if not (words_a & words_b):
                 continue
-            contradiction = (
-                f'INTERNAL_CONTRADICTION: "{claims[idx_a][:120]}" conflicts with '
+            notes.append(
+                f'"{claims[idx_a][:120]}" conflicts with '
                 f'"{claims[idx_b][:120]}" ({raw_a} vs {raw_b}).'
             )
-            if contradiction in existing_text:
-                return claims
-            if len(claims) < max_claims:
-                return claims + [contradiction]
-            return claims[: max(0, max_claims - 1)] + [contradiction]
-    return claims
+    return notes
 
 
 async def extract_claims(
@@ -369,11 +564,8 @@ async def extract_claims(
         "from the text below. Extract ALL verifiable factual claims, technical specifications, "
         "package installation commands (e.g., pip/npm), and policy terms across the ENTIRE "
         "document (including headers, lists, and footers). Do not stop after the first section. "
-        "Compare headers, body sections, lists, and footers for genuine internal contradictions "
-        "where two DIFFERENT parts of the same document state conflicting numbers, dates, or "
-        "policies. Only when such a real conflict exists, emit one priority claim prefixed "
-        'exactly with "INTERNAL_CONTRADICTION:" quoting both differing statements; never emit '
-        "INTERNAL_CONTRADICTION for a single claim or non-conflicting text. Prioritize specific "
+        "Never invent contradiction markers: report only claims that appear verbatim in the text. "
+        "Prioritize specific "
         "statistics, dates, rankings, corporate/government facts, credentials, or concrete assertions. Always keep concrete "
         "experience, project, and technical-skill claims (tools, languages, systems built) "
         "alongside education/credential claims — do not drop experience claims. Ignore opinions, "
@@ -405,8 +597,9 @@ async def extract_claims(
     if not response_text or not str(response_text).strip():
         raise ValueError("Gemini claim extraction returned empty response text.")
     parsed = ExtractedClaims.model_validate_json(response_text)
-    claims = [c.strip() for c in parsed.claims if c.strip()][:max_claims]
-    return _inject_internal_contradictions(claims, max_claims)
+    claims = [c.strip() for c in parsed.claims if c.strip()]
+    claims = _deduplicate_claims(_filter_hallucinated_claims(claims, text))
+    return claims[:max_claims]
 
 
 async def _grounding_generate(
@@ -462,10 +655,14 @@ async def verify_single_claim(
         "claim credits a person/candidate with creating, founding, or holding something that "
         "authoritative evidence attributes to someone else, mark it DISPUTED.\n"
         "- If status is UNVERIFIED, return sources: [] (never invent or use default/preset domains).\n"
-        f"- {STACK_CLAIM_RULE}\n"
+        f"- {SELF_REPORTED_CLAIM_RULE}\n"
+        f"- {BENIGN_INFO_RULE}\n"
+        f"- {MULTILINGUAL_VERIFY_RULE}\n"
+        f"- {UNKNOWN_ENTITY_RULE}\n"
         f"- {STRICT_QUALIFIER_RULE}\n"
         f"- {STRICT_RECENCY_RULE}\n"
         f"- {STRICT_NUMERICAL_CHECK}\n"
+        "- Never report a confidence of 100: clamp your confidence to 95 or below.\n"
         "- Give a confidence score (0-100) and a crisp 1-sentence explanation.\n\n"
         f"CLAIM: {claim}"
     )
@@ -473,6 +670,7 @@ async def verify_single_claim(
     # Clean 2-step path: Call 1 (Search Grounding) -> Call 2 (Structured JSON)
     grounded_resp = await _grounding_generate(client, model, verify_prompt)
     grounded_sources = _extract_grounding_domains(grounded_resp)
+    _labels, grounded_citations = _extract_grounding_citations(grounded_resp)
     grounded_text = getattr(grounded_resp, "text", None) or ""
     format_prompt = (
         "Convert the following fact-check analysis into the exact JSON schema.\n"
@@ -510,6 +708,9 @@ async def verify_single_claim(
     if not verdict_text or not str(verdict_text).strip():
         raise ValueError("Gemini verdict formatting returned empty response text.")
     verdict = SingleClaimVerdict.model_validate_json(verdict_text)
+    verdict = verdict.model_copy(
+        update={"confidence": _clamp_confidence(verdict.confidence)}
+    )
     # Only use real grounded URLs. If grounding returned no relevant URLs, or
     # the verdict is UNVERIFIED, emit sources: [] instead of a fallback list.
     sources = _resolve_claim_sources(
@@ -539,6 +740,7 @@ async def verify_single_claim(
         confidence=verdict.confidence,
         explanation=verdict.explanation,
         sources=sources,
+        source_details=_match_citations(sources, grounded_citations),
     )
 
 
@@ -550,6 +752,7 @@ async def verify_claims_batched(
     model: str,
     claims: list[str],
     trace_id: str = "",
+    goal: str = "",
 ) -> list[VerifiedClaim]:
     """Verify checkable claims in ONE structured grounded Gemini call (plus cache).
 
@@ -589,19 +792,26 @@ async def verify_claims_batched(
             "claim credits a person/candidate with creating, founding, or holding something that "
             "authoritative evidence attributes to someone else, mark it DISPUTED.\n"
             "- If status is UNVERIFIED, return sources: [] (never invent or use default/preset domains).\n"
-            f"- {STACK_CLAIM_RULE}\n"
+            f"- {SELF_REPORTED_CLAIM_RULE}\n"
+            f"- {BENIGN_INFO_RULE}\n"
+            f"- {MULTILINGUAL_VERIFY_RULE}\n"
+            f"- {UNKNOWN_ENTITY_RULE}\n"
             f"- {STRICT_QUALIFIER_RULE}\n"
             f"- {STRICT_RECENCY_RULE}\n"
             f"- {STRICT_NUMERICAL_CHECK}\n"
+            "- Never report a confidence of 100: clamp your confidence to 95 or below.\n"
+            f"- {GOAL_RELEVANCE_RULE}\n"
             "Return a verdict object for every claim_index from 0 to "
             f"{len(to_verify) - 1}, in order. Give confidence (0-100) and a crisp "
             "1-sentence explanation per claim.\n\n"
+            f"DOWNSTREAM AGENT GOAL: {goal or 'unspecified'}\n"
             f"CLAIMS:\n{numbered}"
         )
         grounded_resp = await _grounding_generate(
             client, model, batch_prompt, response_schema=BatchClaimVerdicts
         )
         grounded_sources = _extract_grounding_domains(grounded_resp)
+        _batch_labels, batch_citations = _extract_grounding_citations(grounded_resp)
         response_text = getattr(grounded_resp, "text", None)
         parsed: BatchClaimVerdicts | None = None
         if response_text and str(response_text).strip():
@@ -620,9 +830,10 @@ async def verify_claims_batched(
                     claim_text = to_verify[item.claim_index]
                     verdict = SingleClaimVerdict(
                         status=item.status,
-                        confidence=item.confidence,
+                        confidence=_clamp_confidence(item.confidence),
                         explanation=item.explanation,
                         sources=list(item.sources or []),
+                        goal_relevance=item.goal_relevance,
                     )
                     fresh_verdicts[claim_text] = verdict
 
@@ -676,6 +887,8 @@ async def verify_claims_batched(
             confidence=verdict.confidence,
             explanation=verdict.explanation,
             sources=sources,
+            source_details=_match_citations(sources, batch_citations),
+            goal_relevance=verdict.goal_relevance,
         )
         results.append(verified)
         if trace_id:
@@ -889,20 +1102,42 @@ def build_safety_blocked_envelope(
     )
 
 
+def _resolve_goal_alignment(claims: list[VerifiedClaim], goal: str) -> str:
+    """Classify how well the surviving claims answer the stated downstream goal."""
+    if not (goal or "").strip():
+        return "UNSPECIFIED"
+    scored = [
+        c for c in claims if c.status in ("VERIFIED", "SELF_REPORTED", "BENIGN_INFO")
+    ]
+    if not scored:
+        return "UNSPECIFIED"
+    relevant = [c for c in scored if c.goal_relevance == "RELEVANT"]
+    off_topic = [c for c in scored if c.goal_relevance == "OFF_TOPIC"]
+    if relevant and not off_topic:
+        return "ALIGNED"
+    if relevant and off_topic:
+        return "PARTIAL"
+    if off_topic and not relevant:
+        return "OFF_TOPIC"
+    return "UNSPECIFIED"
+
+
 def assemble_trust_envelope(
     source_label: str,
     claims: list[VerifiedClaim],
     security: SecurityMetadata | None = None,
     quarantined_claims: list[VerifiedClaim] | None = None,
     clean_text: str = "",
+    goal: str = "",
+    internal_contradictions: list[str] | None = None,
 ) -> TrustEnvelope:
     """Stage 4: Deterministic Python trust math + DISPUTED/QUARANTINED context firewall."""
     sec = security or SecurityMetadata()
     raw_claims = list(quarantined_claims or []) + list(claims)
     # Defense in depth: never emit fallback citations on UNVERIFIED claims.
     all_claims = [
-        c.model_copy(update={"sources": []})
-        if c.status == "UNVERIFIED" and c.sources
+        c.model_copy(update={"sources": [], "source_details": []})
+        if c.status == "UNVERIFIED" and (c.sources or c.source_details)
         else c
         for c in raw_claims
     ]
@@ -910,14 +1145,38 @@ def assemble_trust_envelope(
         c.id = idx
 
     verified = [c for c in all_claims if c.status == "VERIFIED"]
+    self_reported = [c for c in all_claims if c.status == "SELF_REPORTED"]
+    benign_info = [c for c in all_claims if c.status == "BENIGN_INFO"]
     disputed = [c for c in all_claims if c.status == "DISPUTED"]
     unverified = [c for c in all_claims if c.status == "UNVERIFIED"]
     quarantined = [c for c in all_claims if c.status == "QUARANTINED"]
 
-    # Spec formula: (verified / total) * 100 - 30 * quarantined, clamped 0..100.
     overall_score = calculate_trust_score(
-        len(verified), len(disputed), len(unverified), len(quarantined)
+        len(verified),
+        len(disputed),
+        len(unverified),
+        len(quarantined),
+        self_reported=len(self_reported),
+        benign_info=len(benign_info),
     )
+    score_status = resolve_score_status(
+        verified=len(verified),
+        disputed=len(disputed),
+        unverified=len(unverified),
+        quarantined=len(quarantined),
+        self_reported=len(self_reported),
+        benign_info=len(benign_info),
+    )
+
+    contradiction_notes = list(internal_contradictions or [])
+    if contradiction_notes and "internal_contradiction" not in sec.risk_tags:
+        sec = sec.model_copy(
+            update={"risk_tags": [*sec.risk_tags, "internal_contradiction"]}
+        )
+
+    goal_alignment = _resolve_goal_alignment(all_claims, goal)
+    if goal_alignment == "OFF_TOPIC" and "goal_mismatch" not in sec.risk_tags:
+        sec = sec.model_copy(update={"risk_tags": [*sec.risk_tags, "goal_mismatch"]})
 
     safe_clean_text = _strip_quarantined_and_disputed(clean_text, all_claims, sec)
 
@@ -927,6 +1186,7 @@ def assemble_trust_envelope(
             # Empty / JS-blocked scrape stubs (<80 visible chars, 0 claims)
             # must never score 100/100.
             overall_score = 0
+            score_status = "UNSCORED"
         return TrustEnvelope(
             url=source_label,
             overall_trust_score=overall_score,
@@ -945,24 +1205,42 @@ def assemble_trust_envelope(
             claims=[],
             clean_agent_context=safe_clean_text if has_safe_text else "",
             sanitized_content=safe_clean_text if has_safe_text else "",
+            goal=goal,
+            score_status=score_status,
+            goal_alignment=goal_alignment,
+            internal_contradictions=contradiction_notes,
         )
 
     summary_parts = [f"{len(verified)} of {len(all_claims)} claims verified"]
+    if self_reported:
+        summary_parts.append(f"{len(self_reported)} self-reported")
+    if benign_info:
+        summary_parts.append(f"{len(benign_info)} benign informational")
     if disputed:
         summary_parts.append(f"{len(disputed)} disputed and filtered")
     if quarantined:
         summary_parts.append(f"{len(quarantined)} quarantined")
     if unverified:
         summary_parts.append(f"{len(unverified)} unverified")
+    if score_status == "UNSCORED":
+        summary_parts.append("no verifiable factual claims to score")
     summary = "; ".join(summary_parts) + "."
+    if goal_alignment == "OFF_TOPIC":
+        summary += (
+            " Claims are factually accurate but off-topic for the stated goal."
+        )
 
-    # Firewall rule: ONLY VERIFIED claims (plus clean procedural/documentation
-    # text when there are no disputed/unverified/quarantined claims) enter
-    # clean_agent_context. Quarantined threats + DISPUTED claims are stripped.
-    context_lines = []
+    # Firewall rule: VERIFIED claims carry citations; SELF_REPORTED and
+    # BENIGN_INFO spans are forwarded with explicit provenance labels.
+    # Quarantined threats + DISPUTED + UNVERIFIED claims are stripped.
+    context_lines: list[str] = []
     for c in verified:
         src = f" (Verified via {', '.join(c.sources)})" if c.sources else " (Verified)"
         context_lines.append(f"- {c.claim}{src}")
+    for c in self_reported:
+        context_lines.append(f"- {c.claim} [Self-reported — not externally verified]")
+    for c in benign_info:
+        context_lines.append(f"- {c.claim} [Benign informational content]")
     clean_agent_context = "\n".join(context_lines)
     if (
         safe_clean_text.strip()
@@ -985,6 +1263,10 @@ def assemble_trust_envelope(
         claims=all_claims,
         clean_agent_context=clean_agent_context,
         sanitized_content=clean_agent_context,
+        goal=goal,
+        score_status=score_status,
+        goal_alignment=goal_alignment,
+        internal_contradictions=contradiction_notes,
     )
 
 
@@ -1085,11 +1367,8 @@ async def extract_claims_openrouter(
         "from the text below. Extract ALL verifiable factual claims, technical specifications, "
         "package installation commands (e.g., pip/npm), and policy terms across the ENTIRE "
         "document (including headers, lists, and footers). Do not stop after the first section. "
-        "Compare headers, body sections, lists, and footers for genuine internal contradictions "
-        "where two DIFFERENT parts of the same document state conflicting numbers, dates, or "
-        "policies. Only when such a real conflict exists, emit one priority claim prefixed "
-        'exactly with "INTERNAL_CONTRADICTION:" quoting both differing statements; never emit '
-        "INTERNAL_CONTRADICTION for a single claim or non-conflicting text. Prioritize specific "
+        "Never invent contradiction markers: report only claims that appear verbatim in the text. "
+        "Prioritize specific "
         "statistics, dates, rankings, corporate/government facts, credentials, or concrete assertions. Always keep concrete "
         "experience, project, and technical-skill claims (tools, languages, systems built) "
         "alongside education/credential claims — do not drop experience claims. Ignore opinions, "
@@ -1119,8 +1398,9 @@ async def extract_claims_openrouter(
             parsed = ExtractedClaims.model_validate_json(
                 _extract_json_block(msg.get("content") or "")
             )
-            claims = [c.strip() for c in parsed.claims if c.strip()][:max_claims]
-            return _inject_internal_contradictions(claims, max_claims)
+            claims = [c.strip() for c in parsed.claims if c.strip()]
+            claims = _deduplicate_claims(_filter_hallucinated_claims(claims, text))
+            return claims[:max_claims]
         except Exception:
             continue
     return []
@@ -1140,7 +1420,8 @@ async def verify_single_claim_openrouter(
     verify_prompt = (
         "Fact-check the following claim carefully.\n"
         "Rules:\n"
-        '- status must be one of "VERIFIED", "DISPUTED", or "UNVERIFIED".\n'
+        '- status must be one of "VERIFIED", "SELF_REPORTED", "BENIGN_INFO", "DISPUTED", or "UNVERIFIED".\n'
+        '- Use SELF_REPORTED for unverifiable personal/resume history and BENIGN_INFO for benign descriptive boilerplate.\n'
         "- Mark VERIFIED only if well-established authoritative facts confirm the claim's core assertion.\n"
         "- Mark DISPUTED if the claim contradicts established facts or is outdated/false.\n"
         "- Mark UNVERIFIED if there is insufficient evidence.\n"
@@ -1149,10 +1430,14 @@ async def verify_single_claim_openrouter(
         "evidence attributes to someone else, mark it DISPUTED. A subjectless fragment like "
         "'Creator of <famous project>' or 'Founder of <famous company>' in a resume refers to "
         "the candidate, so it is DISPUTED when evidence names a different creator or founder.\n"
-        f"- {STACK_CLAIM_RULE}\n"
+        f"- {SELF_REPORTED_CLAIM_RULE}\n"
+        f"- {BENIGN_INFO_RULE}\n"
+        f"- {MULTILINGUAL_VERIFY_RULE}\n"
+        f"- {UNKNOWN_ENTITY_RULE}\n"
         f"- {STRICT_QUALIFIER_RULE}\n"
         f"- {STRICT_RECENCY_RULE}\n"
         f"- {STRICT_NUMERICAL_CHECK}\n"
+        "- Never report a confidence of 100: clamp your confidence to 95 or below.\n"
         "- Judge the core factual assertion as a whole: if the stated figures (additions, percentages, dates) "
         "match authoritative evidence in substance, mark VERIFIED even when the phrasing is imprecise. "
         "Mark DISPUTED only when a stated number, percentage, or date is materially different from the authoritative value.\n"
@@ -1160,7 +1445,7 @@ async def verify_single_claim_openrouter(
         '- For UNVERIFIED claims, or when no directly relevant source is available, set "sources": []. Never use default or preset domains as placeholders.\n'
         # Keep "explanation" before "status": the model reasons about the numbers
         # first and is far more consistent when the verdict follows that reasoning.
-        'Return ONLY valid JSON matching: {"explanation": "...", "status": "VERIFIED" | "DISPUTED" | "UNVERIFIED", "confidence": 90, "sources": ["example.org"]}.\n\n'
+        'Return ONLY valid JSON matching: {"explanation": "...", "status": "VERIFIED" | "SELF_REPORTED" | "BENIGN_INFO" | "DISPUTED" | "UNVERIFIED", "confidence": 90, "sources": ["example.org"]}.\n\n'
         f"CLAIM: {claim}"
     )
     enable_reasoning = (os.getenv("OPENROUTER_REASONING") or "false").strip().lower() == "true"
@@ -1177,6 +1462,9 @@ async def verify_single_claim_openrouter(
         try:
             verdict = SingleClaimVerdict.model_validate_json(
                 _extract_json_block(msg.get("content") or "")
+            )
+            verdict = verdict.model_copy(
+                update={"confidence": _clamp_confidence(verdict.confidence)}
             )
             sources = _resolve_claim_sources(
                 verdict.status, model_sources=verdict.sources
@@ -1284,6 +1572,7 @@ async def run_openrouter_pipeline(
             security=security,
             quarantined_claims=quarantined_claims,
             clean_text=cleaned_text,
+            goal=goal,
         )
 
     sem = asyncio.Semaphore(CLAIM_VERIFY_CONCURRENCY)
@@ -1329,6 +1618,8 @@ async def run_openrouter_pipeline(
         security=security,
         quarantined_claims=quarantined_claims,
         clean_text=cleaned_text,
+        goal=goal,
+        internal_contradictions=detect_internal_contradictions(raw_claims),
     )
 
 
@@ -1416,6 +1707,7 @@ async def run_verification_pipeline(
                 security=security,
                 quarantined_claims=quarantined_claims,
                 clean_text=cleaned_text,
+                goal=goal,
             )
 
         # Preserve legacy per-claim concurrency when tests/embedders swap out
@@ -1466,10 +1758,12 @@ async def run_verification_pipeline(
                 security=security,
                 quarantined_claims=quarantined_claims,
                 clean_text=cleaned_text,
+                goal=goal,
+                internal_contradictions=detect_internal_contradictions(raw_claims),
             )
 
         verified_claims = await verify_claims_batched(
-            client, model, raw_claims, trace_id=trace_id
+            client, model, raw_claims, trace_id=trace_id, goal=goal
         )
         return assemble_trust_envelope(
             source_label,
@@ -1477,6 +1771,8 @@ async def run_verification_pipeline(
             security=security,
             quarantined_claims=quarantined_claims,
             clean_text=cleaned_text,
+            goal=goal,
+            internal_contradictions=detect_internal_contradictions(raw_claims),
         )
     except GeminiSafetyBlockedError as exc:
         logger.warning("Gemini safety filter blocked verification: %s", exc)

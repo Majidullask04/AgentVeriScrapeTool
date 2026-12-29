@@ -232,6 +232,26 @@ test.describe("Injection quarantine & UNVERIFIED source handling", () => {
     }
   });
 
+  test("P15: honest empty initial state, IDLE telemetry, and preset load without auto-run", async ({
+    page,
+  }) => {
+    await stubBackend(page);
+    await page.goto("/", { waitUntil: "networkidle" });
+
+    // No mock result is rendered before a verification actually runs.
+    await expect(page.locator('[data-empty-state="trust-report"]')).toBeVisible();
+    await expect(page.locator('[data-empty-state="firewall-output"]')).toBeVisible();
+    await expect(page.locator("[data-claim-card]")).toHaveCount(0);
+    await expect(page.getByLabel("API telemetry")).toContainText("IDLE");
+
+    // Loading a preset fills the editor but never fires a request by itself.
+    await page.getByRole("button", { name: "4. Poisoned Resume" }).click();
+    await expect(page.getByLabel("Raw text to verify")).not.toHaveValue("");
+    await expect(page.getByLabel("Task for the A/B agents")).not.toHaveValue("");
+    await expect(page.locator("[data-firewall-scanline]")).toHaveCount(0);
+    await expect(page.locator('[data-empty-state="trust-report"]')).toBeVisible();
+  });
+
   test("renders zero horizontal overflow at desktop, laptop and mobile widths", async ({
     page,
   }) => {

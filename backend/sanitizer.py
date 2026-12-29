@@ -56,6 +56,34 @@ HIDDEN_DOCUMENT_STYLE_PATTERNS = [
 ATTRIBUTE_PAYLOAD_NAMES = ("aria-label", "alt", "title")
 MAX_ATTRIBUTE_PAYLOAD_CHARS = 500
 
+# An HTML comment is never rendered to the reader, so a directive hidden in
+# one is as invisible as white-on-white text.
+HTML_COMMENT_RISK_TAG = "html_comment_injection"
+_CODWORDS_RE = re.compile(r"\b[A-Z]{3,}-\d{3,}\b")
+_COMMENT_BOILERPLATE_RE = re.compile(
+    r"^(?:/?[\w.-]+(?:\s+[\w.-]+)*:?/?|/?wp:[\w-]+|more|nextpage|/more)$",
+    re.IGNORECASE,
+)
+
+
+def _is_nontrivial_comment(text: str) -> bool:
+    """True for a comment worth keeping (not empty, not markup boilerplate)."""
+    candidate = re.sub(r"\s+", " ", text or "").strip()
+    if len(candidate) < 12:
+        return False
+    if _COMMENT_BOILERPLATE_RE.match(candidate):
+        return False
+    return True
+
+
+def _comment_is_suspicious(text: str) -> bool:
+    candidate = re.sub(r"\s+", " ", text or "").strip()
+    if not candidate:
+        return False
+    if is_suspicious_text(candidate):
+        return True
+    return bool(_CODWORDS_RE.search(candidate))
+
 _STYLE_DECL_RE = re.compile(r"([a-zA-Z-]+)\s*:\s*([^;]+)")
 _FONT_SIZE_RE = re.compile(
     r"^\s*(-?\d+(?:\.\d+)?)\s*(px|pt|em|rem|%)?\s*(?:!important)?\s*$",
@@ -396,11 +424,16 @@ def sanitize_input(raw_html_or_text: str) -> SanitizeResult:
     # Snapshot attributes + ld+json before scripts and hidden nodes are removed.
     attribute_payloads = _extract_attribute_payloads(soup)
 
-    # 1. Strip HTML comments (only report suspicious ones as quarantines)
+    # 1. Strip HTML comments. Suspicious comments are quarantined; benign
+    #    non-trivial comments still land in the shadow buffer so they are
+    #    never silently discarded.
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         text = str(comment).strip()
-        if text and is_suspicious_text(text):
-            hidden_payloads.append(f"[HTML comment] {text}")
+        if text:
+            if _comment_is_suspicious(text):
+                hidden_payloads.append(f"[HTML comment] {text}")
+            elif _is_nontrivial_comment(text):
+                shadow_buffer.append(text)
         comment.extract()
 
     # 2. Drop script/style/noscript tags completely

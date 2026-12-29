@@ -46,4 +46,5 @@ def register_stage2(name: str):
 # Import strainer modules so their decorators register them in one place.
 from . import injection_shield as _injection_shield  # noqa: E402,F401
 from . import secrets_pii_guard as _secrets_pii_guard  # noqa: E402,F401
+from . import source_trust as _source_trust  # noqa: E402,F401
 from . import claim_verifier as _claim_verifier  # noqa: E402,F401

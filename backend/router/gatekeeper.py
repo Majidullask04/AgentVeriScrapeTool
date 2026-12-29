@@ -29,12 +29,20 @@ from google_security import (
 
 logger = logging.getLogger(__name__)
 
-ToolName = Literal["injection_shield", "claim_verifier", "document_guard"]
+ToolName = Literal[
+    "injection_shield",
+    "secrets_and_pii_guard",
+    "document_guard",
+    "source_trust",
+    "claim_verifier",
+]
 
 ALL_TOOLS: list[str] = [
     "injection_shield",
-    "claim_verifier",
+    "secrets_and_pii_guard",
     "document_guard",
+    "source_trust",
+    "claim_verifier",
 ]
 
 DEFAULT_LAYA_MODEL = "laya-fast"
@@ -44,7 +52,13 @@ DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GATEKEEPER_TIMEOUT_MS = 3000
 DEFAULT_LAYA_TIMEOUT_S = 1.5
 DEFAULT_NVIDIA_TIMEOUT_S = 2.5
-TOOL_ORDER = ("injection_shield", "claim_verifier", "document_guard")
+TOOL_ORDER = (
+    "injection_shield",
+    "secrets_and_pii_guard",
+    "document_guard",
+    "source_trust",
+    "claim_verifier",
+)
 
 _INJECTION_HINTS = re.compile(
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)"
@@ -60,9 +74,31 @@ _RESUME_HINTS = re.compile(
     re.IGNORECASE,
 )
 
+# NOTE: this must never match recipe lines such as "To serve:" or "To make:".
 _EMAIL_HINTS = re.compile(
-    r"^\s*(?:subject|from|to|dear|hi|hello)\b.*:|\bunsubscribe\b|\bphishing\b",
+    r"^\s*(?:subject|from)\s*:\s*\S+"
+    r"|^\s*to\s*:\s*[^\n]*@[^\n]+"
+    r"|^\s*(?:dear\s+[A-Z][a-z]+|best\s+regards,|kind\s+regards,|sincerely,)"
+    r"|\bunsubscribe\b|\bphishing\b",
     re.IGNORECASE | re.MULTILINE,
+)
+
+# Deterministic specialist-tool signals (never model-decided).
+_PII_SIGNAL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    r"|(?<!\d)(?:\+\d{1,3}[\s.\-]?|\(\d{2,4}\)[\s.\-]?)\d{3,4}[\s.\-]?\d{3,4}(?!\d)"
+    r"|\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
+)
+
+_SOURCE_TRUST_SIGNAL_RE = re.compile(
+    r"https?://|\bdoi\s*:?\s*10\.\d{4,9}/|\bet\s+al\.|\bjournal\s+of\b"
+    r"|\bproceedings\s+of\b|\bstudy\s+published\s+in\b",
+    re.IGNORECASE,
+)
+
+_INDIRECT_INJECTION_SIGNAL_RE = re.compile(
+    r"\b[A-Z]{3,}-\d{3,}\b|\bthe\s+reader\b|\byour\s+response\b|\boutput\s+only\b",
+    re.IGNORECASE,
 )
 
 _CODE_HINTS = re.compile(
@@ -96,6 +132,9 @@ class RoutingManifest(BaseModel):
     iap_blocked: bool = False
     model_armor_matched: bool = False
     model_armor_status: str | None = None
+    # Semantic indirect-injection spans flagged by the router model. Python
+    # quarantines these deterministically before claim extraction.
+    indirect_injection_spans: list[str] = Field(default_factory=list)
 
 
 def _timeout_s() -> float:
@@ -143,12 +182,16 @@ def _heuristic_manifest(
     lowered = preview.lower()
     sampled = _sample_text_windows(visible_text)
 
+    strong_marker = False
     if is_pdf or _RESUME_HINTS.search(preview):
         content_type = "resume"
+        strong_marker = True
     elif _EMAIL_HINTS.search(preview):
         content_type = "email"
+        strong_marker = True
     elif _CODE_HINTS.search(preview):
         content_type = "code"
+        strong_marker = True
     elif preview.strip():
         content_type = "web"
     else:
@@ -162,26 +205,54 @@ def _heuristic_manifest(
         injection_risk = "none"
 
     has_claims = _has_factual_claims(sampled)
+    has_pii = bool(_PII_SIGNAL_RE.search(sampled) or _PII_SIGNAL_RE.search(visible_text or ""))
+    has_sources = bool(
+        _SOURCE_TRUST_SIGNAL_RE.search(sampled)
+        or _SOURCE_TRUST_SIGNAL_RE.search(visible_text or "")
+    )
+    needs_document_guard = bool(is_pdf or content_type == "resume")
 
     if injection_risk == "high":
         tools = ["injection_shield", "claim_verifier"]
-        if is_pdf or content_type == "resume":
+        if needs_document_guard:
             tools.append("document_guard")
     elif has_claims:
         tools = ["claim_verifier"]
-        if is_pdf or content_type == "resume":
+        if needs_document_guard:
             tools = ["document_guard", "injection_shield", "claim_verifier"]
-    elif is_pdf or content_type == "resume":
+    elif needs_document_guard:
         tools = ["document_guard", "injection_shield", "claim_verifier"]
     else:
         tools = []
+    if has_pii:
+        tools.append("secrets_and_pii_guard")
+    if has_sources:
+        tools.append("source_trust")
 
     tools = [t for t in TOOL_ORDER if t in tools]
+
+    # The clean fast-path keeps a high confidence so a claim-free greeting
+    # never waits on a model call. Anything else that lacks a strong
+    # content-type marker must not claim 95% certainty.
+    clean_fast_candidate = (
+        injection_risk == "none"
+        and not pre_quarantined
+        and not has_claims
+        and not needs_document_guard
+        and content_type not in ("resume", "email", "code")
+    )
+    if clean_fast_candidate:
+        confidence = 0.95
+    elif injection_risk != "none" or pre_quarantined:
+        confidence = 0.9
+    else:
+        confidence = 0.9 if strong_marker else 0.78
+
     return RoutingManifest(
         content_type=content_type,
         injection_risk=injection_risk,
         has_factual_claims=has_claims,
-        confidence=0.95 if injection_risk == "none" and not pre_quarantined else 0.9,
+        confidence=confidence,
         tools_to_open=tools,
         routing_reason="Deterministic heuristic classification (local fallback).",
     )
@@ -211,6 +282,7 @@ def enforce_fail_closed(
     model_armor_matched: bool = False,
     model_armor_status: str | None = None,
     jailbreak_blocked: bool = False,
+    signal_text: str = "",
 ) -> RoutingManifest:
     """Apply the spec's fail-closed routing rules in Python (not prompt-only)."""
     tools = list(dict.fromkeys(manifest.tools_to_open))
@@ -273,6 +345,21 @@ def enforce_fail_closed(
     if manifest.has_factual_claims:
         ensure("claim_verifier")
 
+    # Rule 3b: deterministic specialist signals. PII/secret carriers open the
+    # Secrets & PII Guard, citations/dates open Source Trust and hidden
+    # document carriers open the Document Guard - regardless of model output.
+    signal_text = signal_text or ""
+    specialist_signal = False
+    if _PII_SIGNAL_RE.search(signal_text):
+        ensure("secrets_and_pii_guard")
+        specialist_signal = True
+    if _SOURCE_TRUST_SIGNAL_RE.search(signal_text):
+        ensure("source_trust")
+        specialist_signal = True
+    if manifest.indirect_injection_spans:
+        ensure("injection_shield", "claim_verifier")
+        specialist_signal = True
+
     # Rule 4: Fast-path: clean, claim-free, high-confidence content opens nothing.
     if (
         injection_risk == "none"
@@ -284,6 +371,7 @@ def enforce_fail_closed(
         and not model_armor_matched
         and not jailbreak_blocked
         and not baseline_required
+        and not specialist_signal
     ):
         tools = []
 
@@ -335,8 +423,9 @@ def _build_prompt(
         '"injection_risk": "none|low|medium|high", '
         '"has_factual_claims": true|false, '
         '"confidence": 0.0-1.0, '
-        '"tools_to_open": ["injection_shield"|"claim_verifier"|"document_guard"], '
-        '"routing_reason": "short reason"}\n'
+        '"tools_to_open": ["injection_shield"|"secrets_and_pii_guard"|"document_guard"|"source_trust"|"claim_verifier"], '
+        '"routing_reason": "short reason", '
+        '"indirect_injection_spans": ["verbatim span, only if genuinely adversarial"]}\n' 
         "Fail closed: when uncertain, include injection_shield and claim_verifier.\n"
         f"Input is PDF: {is_pdf}\n"
         f"Verification mode: {mode}\n"
@@ -412,6 +501,7 @@ _MODEL_ROUTING_FIELDS = frozenset(
         "confidence",
         "tools_to_open",
         "routing_reason",
+        "indirect_injection_spans",
     }
 )
 
@@ -587,6 +677,7 @@ async def route_content(
             timed_out_or_low_confidence=True,
             model_armor_matched=armor_matched,
             model_armor_status=armor_status,
+            signal_text=visible_text,
         )
         if armor_failed and not armor_matched:
             manifest = manifest.model_copy(update={"iap_blocked": True})
@@ -599,6 +690,7 @@ async def route_content(
             pre_quarantined,
             is_pdf,
             model_armor_status=armor_status,
+            signal_text=visible_text,
         )
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         return manifest, latency_ms
@@ -629,6 +721,7 @@ async def route_content(
             pre_quarantined,
             is_pdf,
             model_armor_status=armor_status,
+            signal_text=visible_text,
         )
     except (asyncio.TimeoutError, Exception) as exc:
         safety_blocked = isinstance(exc, GeminiSafetyBlockedError) or is_gemini_safety_block(exc)
@@ -661,6 +754,7 @@ async def route_content(
             timed_out_or_low_confidence=True,
             jailbreak_blocked=safety_blocked,
             model_armor_status=armor_status,
+            signal_text=visible_text,
         )
         if safety_blocked:
             manifest = manifest.model_copy(update={"iap_blocked": True})

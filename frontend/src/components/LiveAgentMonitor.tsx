@@ -11,7 +11,7 @@ interface LiveAgentMonitorProps {
   connected: boolean;
   currentEnvelope: TrustEnvelope;
   currentLatencyMs: number;
-  currentCacheStatus: "HIT" | "MISS" | "MOCK";
+  currentCacheStatus: "HIT" | "MISS" | "MOCK" | "IDLE";
   isLoading: boolean;
   /** Increments on every fresh envelope so stages settle even without SSE. */
   resultSeq: number;
@@ -133,7 +133,10 @@ export function LiveAgentMonitor({
     currentEnvelope.security?.quarantined_spans ??
     Number(secMeta.quarantined_spans ?? 0);
   const piiRedacted = Number(
-    completeData.pii_redacted_count ?? secMeta.pii_redacted_count ?? 0
+    currentEnvelope.security?.pii_redacted_count ??
+      completeData.pii_redacted_count ??
+      secMeta.pii_redacted_count ??
+      0
   );
 
   const totalClaims = currentEnvelope.claims.length;
@@ -161,12 +164,17 @@ export function LiveAgentMonitor({
       ? `${completeData.latency_ms.toLocaleString()} ms`
       : `${currentLatencyMs.toLocaleString()} ms (${currentCacheStatus})`;
 
+  const citedVerifiedCount = currentEnvelope.claims.filter(
+    (c) => c.status === "VERIFIED" && (c.sources?.length ?? 0) > 0
+  ).length;
   const cleanCharsDisplay = `${cleanChars} chars${
     cleanChars < rawChars
       ? ` (${noisePct}% noise cut)`
-      : verifiedCount > 0
+      : citedVerifiedCount > 0
         ? " (verified + cited)"
-        : " (sanitized)"
+        : verifiedCount > 0
+          ? " (verified, uncited)"
+          : " (sanitized)"
   }`;
   const trustMathDisplay = `Weighted formula = ${currentEnvelope.overall_trust_score} / 100`;
   const callerSizeRaw = `${caller} · ${
@@ -351,8 +359,10 @@ export function LiveAgentMonitor({
   ];
   const SPECIALIST_LABELS: Record<string, string> = {
     injection_shield: "Injection Shield",
-    claim_verifier: "Claim Verifier",
+    secrets_and_pii_guard: "Secrets & PII Guard",
     document_guard: "Document Guard",
+    source_trust: "Source Trust",
+    claim_verifier: "Claim Verifier",
   };
   const activeStageIndex = isLoading
     ? stages.findIndex((stage) => stage.state === "active")

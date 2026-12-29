@@ -1,8 +1,14 @@
 export type ClaimStatus =
   | "VERIFIED"
+  | "SELF_REPORTED"
+  | "BENIGN_INFO"
   | "DISPUTED"
   | "UNVERIFIED"
   | "QUARANTINED";
+
+export type GoalRelevance = "RELEVANT" | "OFF_TOPIC" | "UNSPECIFIED";
+export type GoalAlignment = "ALIGNED" | "PARTIAL" | "OFF_TOPIC" | "UNSPECIFIED";
+export type ScoreStatus = "SCORED" | "UNSCORED" | "BLOCKED";
 
 export interface VerifyRequest {
   url?: string | null;
@@ -10,6 +16,8 @@ export interface VerifyRequest {
   pdf_base64?: string | null;
   pdf_filename?: string | null;
   max_claims?: number;
+  goal?: string;
+  mode?: "strict" | "standard";
 }
 
 export interface SecurityMetadata {
@@ -24,6 +32,13 @@ export interface SecurityMetadata {
   render_engine?: string | null;
 }
 
+export interface SourceCitation {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+}
+
 export interface VerifiedClaim {
   id: number;
   claim: string;
@@ -31,6 +46,9 @@ export interface VerifiedClaim {
   confidence: number;
   explanation: string;
   sources: string[];
+  source_details?: SourceCitation[];
+  source_quote?: string | null;
+  goal_relevance?: GoalRelevance;
 }
 
 export interface QuarantinedInjectionItem {
@@ -86,6 +104,9 @@ export interface TrustEnvelope {
   degraded_reason?: string | null;
   security_meta?: Record<string, unknown> | null;
   render_engine?: string | null;
+  internal_contradictions?: string[];
+  goal_alignment?: GoalAlignment;
+  score_status?: ScoreStatus;
 }
 
 export interface VerifyResponseMeta {
@@ -126,7 +147,16 @@ export interface CompareAudit {
   protected_status: string;
   injections_stopped: number;
   disputed_claims_stripped: number;
+  unverified_claims_stripped: number;
   verified_claims_forwarded: number;
+  same_model?: boolean;
+  unprotected_model?: string | null;
+  protected_model?: string | null;
+}
+
+export interface ComparePrompts {
+  unprotected_system: string;
+  protected_system: string;
 }
 
 export interface AgentComparisonResult {
@@ -146,4 +176,5 @@ export interface AgentComparisonResult {
     context_seen_chars: number;
   };
   comparison: CompareAudit;
+  prompts?: ComparePrompts;
 }

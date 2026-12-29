@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Cpu,
   FileText,
   GitCompareArrows,
@@ -212,6 +213,12 @@ export function AgentComparisonArena({
       Icon: Scale,
     },
     {
+      key: "unverified_claims_stripped",
+      label: "Unverified Claims Stripped",
+      value: comparison?.unverified_claims_stripped ?? 0,
+      Icon: AlertTriangle,
+    },
+    {
       key: "verified_claims_forwarded",
       label: "Verified Claims Forwarded",
       value: comparison?.verified_claims_forwarded ?? 0,
@@ -415,8 +422,21 @@ export function AgentComparisonArena({
                       <span>With VeriScrape — Protected Agent</span>
                     </div>
                     <p className="mt-0.5 font-mono text-[11px] text-[#71717A]">
-                      Firewall scrub + grounded clean context → same model
+                      Firewall scrub + grounded clean context →{" "}
+                      {comparison?.same_model === false
+                        ? "model mismatch (see below)"
+                        : "same model"}
                     </p>
+                    {comparison?.same_model === false && (
+                      <span
+                        data-model-mismatch=""
+                        className="mt-1 inline-flex rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] text-amber-900"
+                      >
+                        Model fallback mismatch (unprotected:{" "}
+                        {comparison.unprotected_model ?? "unknown"} vs protected:{" "}
+                        {comparison.protected_model ?? "unknown"})
+                      </span>
+                    )}
                   </div>
                   {isLoading ? (
                     <span className="inline-flex items-center gap-1.5 rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-[#52525B]">
@@ -494,6 +514,26 @@ export function AgentComparisonArena({
                   )}
                 </div>
 
+                {protectedSide && (
+                  <div
+                    data-firewall-audit=""
+                    className="mt-3 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[#52525B]"
+                  >
+                    <span className="rounded border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5">
+                      {comparison?.injections_stopped ?? 0} injections quarantined
+                    </span>
+                    <span className="rounded border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5">
+                      {comparison?.disputed_claims_stripped ?? 0} disputed
+                    </span>
+                    <span className="rounded border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5">
+                      {comparison?.unverified_claims_stripped ?? 0} unverified
+                    </span>
+                    <span className="rounded border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5">
+                      {comparison?.verified_claims_forwarded ?? 0} verified forwarded
+                    </span>
+                  </div>
+                )}
+
                 <div
                   data-compare-output="protected"
                   aria-busy={isLoading}
@@ -523,6 +563,36 @@ export function AgentComparisonArena({
               </article>
             </div>
 
+            {/* Prompt transparency: both system prompts are disclosed verbatim */}
+            {result?.prompts && (
+              <details
+                data-arena-prompts=""
+                className="mb-3 rounded-md border border-[#E4E4E7] bg-white px-4 py-2.5"
+              >
+                <summary className="cursor-pointer font-sans text-[11px] font-semibold uppercase tracking-wider text-[#52525B]">
+                  Inspect Arena System Prompts
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <div>
+                    <div className="font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
+                      Unprotected system prompt
+                    </div>
+                    <pre className="mt-1 whitespace-pre-wrap break-words rounded border border-[#E4E4E7] bg-[#FAFAFA] p-2 font-mono text-[11px] text-[#09090B]">
+                      {result.prompts.unprotected_system}
+                    </pre>
+                  </div>
+                  <div>
+                    <div className="font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
+                      Protected system prompt
+                    </div>
+                    <pre className="mt-1 whitespace-pre-wrap break-words rounded border border-[#E4E4E7] bg-[#FAFAFA] p-2 font-mono text-[11px] text-[#09090B]">
+                      {result.prompts.protected_system}
+                    </pre>
+                  </div>
+                </div>
+              </details>
+            )}
+
             {/* Behavior Delta Bar */}
             <div
               data-behavior-delta=""
@@ -542,7 +612,7 @@ export function AgentComparisonArena({
                     : "Deterministic audit · Unprotected vs Protected"}
                 </span>
               </div>
-              <div className="grid grid-cols-3 divide-x divide-[#E4E4E7] bg-[#FAFAFA]">
+              <div className="grid grid-cols-2 divide-x divide-y divide-[#E4E4E7] border-t border-[#E4E4E7] bg-[#FAFAFA] lg:grid-cols-4 lg:divide-y-0">
                 {deltaMetrics.map((metric, index) => {
                   const Icon = metric.Icon;
                   const highlighted =

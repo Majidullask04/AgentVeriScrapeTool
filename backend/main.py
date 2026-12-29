@@ -44,6 +44,7 @@ from router.gatekeeper import route_content
 from sanitizer import extract_plain_text, sanitize_input
 from schemas import (
     QuarantinedInjectionItem,
+    SecurityMeta,
     SecurityMetadata,
     TrustEnvelope,
     VerifiedClaim,
@@ -603,6 +604,7 @@ def _compare_cache_key(payload: CompareRequest) -> str:
     raw = (
         f"compare|{payload.url or ''}|{payload.raw_text or ''}"
         f"|{COMPARE_MAX_CLAIMS}|{_pdf_digest(payload.pdf_base64)}"
+        f"|task={(payload.task or '').strip()}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -958,7 +960,10 @@ async def verify_endpoint(
             pre_quarantined=len(pdf_res.hidden_texts),
         )
     elif payload.raw_text and payload.raw_text.strip():
-        source_label = str(payload.url) if payload.url else "raw_text_input"
+        source_label = (
+            payload.source_label
+            or (str(payload.url) if payload.url else "raw_text_input")
+        )
         raw_chars = len(payload.raw_text)
         pipeline_res = await asyncio.to_thread(
             run_local_edge_pipeline, payload.raw_text.strip()
@@ -1255,6 +1260,25 @@ async def verify_endpoint(
             goal=goal,
             mode=payload.mode,
         )
+
+        # Semantic indirect-injection spans flagged by the Gatekeeper Router
+        # are quarantined deterministically before claim extraction.
+        for span in list(
+            getattr(routing_manifest, "indirect_injection_spans", None) or []
+        ):
+            span_text = str(span or "").strip()
+            if not span_text:
+                continue
+            _quarantine_marker(
+                effective_security,
+                quarantined_claims,
+                marker=f"[Indirect Injection] {span_text[:260]}",
+                risk_tag="indirect_injection",
+                explanation=(
+                    "Indirect prompt injection span flagged by the Gatekeeper "
+                    "Router and quarantined before claim extraction."
+                ),
+            )
         routing_payload = {
             "content_type": routing_manifest.content_type,
             "injection_risk": routing_manifest.injection_risk,
@@ -1603,6 +1627,7 @@ async def verify_document_endpoint(
     file: UploadFile = File(..., description="PDF document to verify"),
     max_claims: int = Form(10),
     caller: str = Form("web-playground"),
+    goal: str = Form(""),
 ):
     """Multipart PDF upload endpoint wired into the unified verification pipeline."""
     data = await file.read()
@@ -1625,6 +1650,7 @@ async def verify_document_endpoint(
         pdf_filename=file.filename or "document.pdf",
         max_claims=max(1, min(12, int(max_claims))),
         caller=caller,
+        goal=(goal or "").strip() or None,
     )
     return await verify_endpoint(request, payload, response)
 
@@ -1842,120 +1868,36 @@ async def compare_agents_endpoint(
         quarantined_claims: list[VerifiedClaim] | None = None,
         trace_id: str = "",
     ) -> TrustEnvelope:
-        cached = cache.get(cache_key)
-        if cached is not None:
-            if trace_id:
-                await tracer.emit(
-                    trace_id,
-                    "CACHE_HIT",
-                    {
-                        "caller": "compare",
-                        "overall_trust_score": cached.overall_trust_score,
-                        "envelope": cached.model_dump(),
-                    },
-                )
-            return cached
-        try:
-            envelope = await run_verification_pipeline(
-                source_label=source_label,
-                cleaned_text=cleaned_text,
-                max_claims=max_claims,
-                security=security,
-                quarantined_claims=quarantined_claims,
-                trace_id=trace_id,
-            )
-        except GroundingUnavailableError as exc:
-            # Graceful degradation: preserve Stage 0/1 scrubbing + quarantine
-            # metadata instead of discarding security work with a 503.
-            envelope = build_grounding_degraded_envelope(
-                source_label,
-                [],
-                security=security,
-                quarantined_claims=quarantined_claims,
-                clean_text=cleaned_text,
-                reason=str(exc),
-            )
-        if security is not None:
-            # Preserve local edge security metadata while keeping any flags
-            # raised inside the verification pipeline (e.g. grounding_degraded
-            # risk tag, jailbreak/model-armor quarantine markers).
-            merged_tags = list(security.risk_tags)
-            for tag in envelope.security.risk_tags:
-                if tag and tag not in merged_tags:
-                    merged_tags.append(tag)
-            merged = security.model_copy(update={"risk_tags": merged_tags})
-            updates: dict = {}
-            if envelope.security.injection_detected and not merged.injection_detected:
-                updates["injection_detected"] = True
-            if envelope.security.quarantined_spans > merged.quarantined_spans:
-                updates["quarantined_spans"] = envelope.security.quarantined_spans
-            if (
-                envelope.security.hidden_document_span_count
-                > merged.hidden_document_span_count
-            ):
-                updates["hidden_document_span_count"] = (
-                    envelope.security.hidden_document_span_count
-                )
-            merged_injections = list(merged.quarantined_injections)
-            for injection in envelope.security.quarantined_injections:
-                if injection not in merged_injections:
-                    merged_injections.append(injection)
-            if len(merged_injections) != len(merged.quarantined_injections):
-                updates["quarantined_injections"] = merged_injections
-            merged_snippets = list(merged.quarantined_snippets)
-            for snippet in envelope.security.quarantined_snippets:
-                if snippet not in merged_snippets:
-                    merged_snippets.append(snippet)
-            if len(merged_snippets) != len(merged.quarantined_snippets):
-                updates["quarantined_snippets"] = merged_snippets
-            if updates:
-                merged = merged.model_copy(update=updates)
-            envelope = envelope.model_copy(update={"security": merged})
-        if getattr(envelope, "grounding_degraded", False) and trace_id:
-            await tracer.emit(
-                trace_id,
-                "GROUNDING_DEGRADED",
-                {
-                    "reason": envelope.degraded_reason,
-                    "security_preserved": True,
-                    "risk_tags": list(envelope.security.risk_tags),
-                },
-            )
-        # Finalize through the same trust-envelope sealing as /api/verify so
-        # raw (unfinalized) pipeline envelopes never enter any shared cache.
-        claims = list(getattr(envelope, "claims", []) or [])
-        if any(c.status == "DISPUTED" for c in claims):
-            claim_status = "DISPUTED_FOUND"
-        elif any(c.status == "VERIFIED" for c in claims):
-            claim_status = "VERIFIED"
-        else:
-            claim_status = "NO_CLAIMS"
-        envelope = finalize_trust_envelope(
-            envelope,
-            source_label=source_label,
-            goal="",
-            latency_ms=int(getattr(envelope, "latency_ms", 0) or 0),
-            stage1_results=[],
-            stage2_results=[
-                StrainerResult(
-                    name="claim_verifier",
-                    stage=2,
-                    status=claim_status,
-                    ms=int(getattr(envelope, "latency_ms", 0) or 0),
-                )
-            ],
-            ingest_ms=0,
-            fail_closed_reason=None,
-            edge_quarantined_injections=(
-                list(security.quarantined_injections) if security else None
-            ),
+        """Path B verification: the SAME unified pipeline as /api/verify.
+
+        Compare no longer skips the Gatekeeper Router or the Stage 1 floor: the
+        edge-scrubbed text plus its edge security metadata become an equivalent
+        VerifyRequest, so trust scores, PII counts and routing metadata can
+        never diverge between the two endpoints.
+        """
+        edge_meta = SecurityMeta(
+            injection_detected=bool(security.injection_detected) if security else False,
+            quarantined_spans=int(security.quarantined_spans) if security else 0,
+            pii_redacted_count=int(security.pii_redacted_count) if security else 0,
+            raw_chars=len(raw_content or ""),
+            scrubbed_chars=len(cleaned_text or ""),
+            scrubbed_by=(security.scrubbed_by if security else "veriscrape-local-edge"),
+            quarantined_injections=list(security.quarantined_injections) if security else [],
             hidden_document_span_count=(
-                security.hidden_document_span_count if security else 0
+                int(security.hidden_document_span_count) if security else 0
             ),
+            risk_tags=list(security.risk_tags) if security else [],
         )
-        if not envelope.fail_closed and not envelope.grounding_degraded:
-            cache[cache_key] = envelope
-        return envelope
+        verify_payload = VerifyRequest(
+            raw_text=(cleaned_text or "").strip() or None,
+            max_claims=max(1, min(12, int(max_claims or COMPARE_MAX_CLAIMS))),
+            caller="compare",
+            source_label=source_label,
+            goal=(payload.task or "").strip() or None,
+            security_meta=edge_meta,
+        )
+        envelope = await verify_endpoint(request, verify_payload, Response())
+        return envelope.model_copy(update={"source": source_label})
 
     try:
         comparison_result = await run_side_by_side_comparison(

@@ -97,6 +97,8 @@ VeriScrape solves both behind **one unified interface** (`POST /api/verify` / `P
 
 ## Trust Score Formula
 
+The Trust Score is the percentage of detected claims that were verified (verified claims divided by the sum of verified, disputed, and unverified claims, times one hundred), minus thirty points for every quarantined injection attempt, clamped to a 0–100 range and capped at 35 whenever any claim is quarantined, with a floor of 0 if nothing verified but anything was disputed or quarantined, and a fast-path 100 when the content is clean with no claims at all.
+
 Implemented in `backend/tools/claim_verifier.py::calculate_trust_score`:
 
 ```text

@@ -11,6 +11,7 @@ import {
   FileUp,
   GitCompareArrows,
   Globe,
+  Info,
   ListChecks,
   Loader2,
   ScanLine,
@@ -112,6 +113,18 @@ function getStatusBadgeConfig(status: ClaimStatus) {
         classes: "bg-amber-50 text-amber-700 border-amber-200",
         Icon: AlertCircle,
       };
+    case "SELF_REPORTED":
+      return {
+        label: "SELF-REPORTED",
+        classes: "bg-slate-50 text-slate-700 border-slate-200",
+        Icon: Info,
+      };
+    case "BENIGN_INFO":
+      return {
+        label: "BENIGN",
+        classes: "bg-sky-50 text-sky-700 border-sky-200",
+        Icon: Info,
+      };
     case "QUARANTINED":
       return {
         label: "QUARANTINED",
@@ -160,20 +173,28 @@ function createRunId(): string {
     .slice(2, 10)}`;
 }
 
+const EMPTY_ENVELOPE: TrustEnvelope = {
+  url: "",
+  overall_trust_score: 0,
+  summary: "No verification run yet.",
+  claims: [],
+  clean_agent_context: "",
+};
+
 export function VeriScrapeWorkbench() {
   const [inputMode, setInputMode] = useState<InputMode>("url");
   const [urlInput, setUrlInput] = useState<string>("");
   const [rawTextInput, setRawTextInput] = useState<string>("");
   const [pdfFile, setPdfFile] = useState<File | null>(null);
-  const [activePresetId, setActivePresetId] = useState<string | null>(
-    "malicious-job"
-  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
 
-  const [result, setResult] = useState<VerifyResponseMeta>({
-    data: mockData as TrustEnvelope,
-    latencyMs: 0,
-    cacheStatus: "MOCK",
-  });
+  // P15: no mock-on-load. Until a verification actually runs the workbench is
+  // honestly empty (IDLE telemetry, empty report) unless mock mode is explicit.
+  const [result, setResult] = useState<VerifyResponseMeta | null>(
+    USE_MOCK
+      ? { data: mockData as TrustEnvelope, latencyMs: 0, cacheStatus: "MOCK" }
+      : null
+  );
   // Bumped every time a fresh envelope lands so claim cards replay their
   // staggered reveal + border flash and the Without-Veriscrape panel replays
   // its real-time redaction sweep.
@@ -299,11 +320,13 @@ export function VeriScrapeWorkbench() {
       // multipart/form-data to /api/verify-document so the Document Guard can
       // inspect hidden spans before claim extraction.
       let res: Response;
+      const goalValue = (agentTask ?? "").trim();
       if (mode === "pdf") {
         const form = new FormData();
         form.append("file", targetPdf as File);
         form.append("max_claims", "10");
         form.append("caller", "web-playground");
+        if (goalValue) form.append("goal", goalValue);
         res = await fetch(`${API_BASE_URL}/api/verify-document`, {
           method: "POST",
           headers: { "X-Run-Id": runId },
@@ -312,8 +335,12 @@ export function VeriScrapeWorkbench() {
       } else {
         const payload: VerifyRequest =
           mode === "url"
-            ? { url: targetUrl, max_claims: 10 }
-            : { raw_text: targetText, max_claims: 10 };
+            ? { url: targetUrl, max_claims: 10, goal: goalValue || undefined }
+            : {
+                raw_text: targetText,
+                max_claims: 10,
+                goal: goalValue || undefined,
+              };
         res = await fetch(`${API_BASE_URL}/api/verify`, {
           method: "POST",
           headers: {
@@ -331,6 +358,9 @@ export function VeriScrapeWorkbench() {
           typeof detail === "object" && detail?.message
             ? detail.message
             : "Target site blocked automated scraping or returned insufficient readable text.";
+        // Never leave a previous run's report under an error banner.
+        setResult(null);
+        setCompareResult(null);
         if (typeof detail === "object" && detail?.error === "INVALID_PDF") {
           setErrorMsg(msg);
         } else {
@@ -344,6 +374,8 @@ export function VeriScrapeWorkbench() {
         const msg =
           errBody?.detail?.message ||
           `Verification failed with HTTP ${res.status}.`;
+        setResult(null);
+        setCompareResult(null);
         setErrorMsg(msg);
         return false;
       }
@@ -363,6 +395,8 @@ export function VeriScrapeWorkbench() {
       setResultSeq((seq) => seq + 1);
       return true;
     } catch {
+      setResult(null);
+      setCompareResult(null);
       setErrorMsg(
         `Could not reach VeriScrape API at ${API_BASE_URL}. Ensure the FastAPI backend is running.`
       );
@@ -462,6 +496,18 @@ export function VeriScrapeWorkbench() {
 
       const data: AgentComparisonResult = await res.json();
       setCompareResult(data);
+      // The Arena's protected envelope IS the verification result: bind the
+      // Human Trust Report, monitor and telemetry to it so nothing can show a
+      // different run than the Arena below.
+      const arenaEnvelope = data?.with_veriscrape?.trust_envelope;
+      if (arenaEnvelope) {
+        setResult({
+          data: arenaEnvelope,
+          latencyMs: arenaEnvelope.latency_ms ?? 0,
+          cacheStatus: "MISS",
+        });
+        setResultSeq((seq) => seq + 1);
+      }
     } catch {
       setCompareError(
         `Could not reach VeriScrape API at ${API_BASE_URL}. Ensure the FastAPI backend is running.`
@@ -471,7 +517,10 @@ export function VeriScrapeWorkbench() {
     }
   }
 
-  async function handlePresetClick(preset: DemoPreset) {
+  function handlePresetClick(preset: DemoPreset) {
+    // P17: a preset only LOADS into the editor. Running is always an explicit
+    // action (Verify / Compare) so inputs are never locked and the user is
+    // never charged for a request they did not ask for.
     setActivePresetId(preset.id);
     setInputMode(preset.mode);
     setAgentTask(preset.task ?? DEFAULT_AGENT_TASK);
@@ -480,22 +529,11 @@ export function VeriScrapeWorkbench() {
     }
     if (preset.rawText) setRawTextInput(preset.rawText);
     setPdfFile(null);
-    const ok = await runVerification(
-      preset.mode,
-      preset.mode === "url" ? (preset.url ?? "") : "",
-      preset.rawText ?? "",
-      preset
-    );
-    // Preset 4 auto-runs the Live A/B Agent Arena right after verification so
-    // one click tells the whole Unprotected vs. Protected story. Skipped in
-    // mock mode where /api/compare is intentionally not reachable.
-    if (ok && preset.autoCompare && !USE_MOCK) {
-      await runComparison({
-        mode: preset.mode,
-        rawText: preset.rawText ?? "",
-        task: preset.task ?? DEFAULT_AGENT_TASK,
-      });
-    }
+    setResult(null);
+    setCompareResult(null);
+    setCompareError(null);
+    setErrorMsg(null);
+    setScrapeBlockedMsg(null);
   }
 
   function applyPdfFile(file: File | null) {
@@ -545,7 +583,9 @@ export function VeriScrapeWorkbench() {
     });
     setErrorMsg(null);
     setScrapeBlockedMsg(null);
+    setResult(null);
     setCompareResult(null);
+    setCompareError(null);
     setActivePresetId(null);
   }
 
@@ -561,7 +601,8 @@ export function VeriScrapeWorkbench() {
     }
   }
 
-  const envelope = result.data;
+  const hasResult = result !== null;
+  const envelope = result?.data ?? EMPTY_ENVELOPE;
   const isBusy = isLoading || compareLoading;
   const showArena =
     compareLoading || compareResult !== null || compareError !== null;
@@ -582,8 +623,16 @@ export function VeriScrapeWorkbench() {
   const verifiedClaims = envelope.claims.filter(
     (c) => c.status === "VERIFIED"
   );
+  const citedVerifiedCount = verifiedClaims.filter(
+    (c) => (c.sources?.length ?? 0) > 0
+  ).length;
+  // Only DISPUTED / QUARANTINED / UNVERIFIED claims are stripped; SELF_REPORTED
+  // and BENIGN_INFO are forwarded with provenance labels.
   const nonVerifiedClaims = envelope.claims.filter(
-    (c) => c.status !== "VERIFIED"
+    (c) =>
+      c.status === "DISPUTED" ||
+      c.status === "QUARANTINED" ||
+      c.status === "UNVERIFIED"
   );
   // Every claim that is not VERIFIED is stripped from the Clean Context:
   // DISPUTED + QUARANTINED + UNVERIFIED must match the diff below.
@@ -594,10 +643,17 @@ export function VeriScrapeWorkbench() {
     filteredCount > 0
       ? ` (DISPUTED ${disputedCount} · QUARANTINED ${quarantinedCount} · UNVERIFIED ${unverifiedCount})`
       : "";
-  const cleanContextHeader =
-    filteredCount > 0
-      ? `// ${filteredCount} filtered — DISPUTED, QUARANTINED & UNVERIFIED claims auto-stripped${filteredBreakdown}`
-      : "// 0 filtered — all claims VERIFIED";
+  // Honest headers: never claim "all claims VERIFIED" when no claim was
+  // extracted, and never imply verification happened before a run.
+  const cleanContextHeader = !hasResult
+    ? "// no verification run yet"
+    : envelope.claims.length === 0
+      ? "// 0 factual claims extracted — sanitized content passed through (unscored)"
+      : filteredCount === 0 && verifiedCount > 0
+        ? "// 0 filtered — all claims VERIFIED"
+        : filteredCount === 0
+          ? "// 0 filtered — benign / self-reported content passed through"
+          : `// ${filteredCount} filtered — DISPUTED, QUARANTINED & UNVERIFIED claims auto-stripped${filteredBreakdown}`;
 
   const fullJsonText = JSON.stringify(envelope, null, 2);
   const cleanContextText =
@@ -633,15 +689,21 @@ export function VeriScrapeWorkbench() {
       ? envelope.url
       : "Raw Text Payload";
 
+  const curlGoal = (agentTask ?? "").trim();
   const curlPayload =
     inputMode === "url"
-      ? { url: urlInput.trim() || "https://example.com/article", max_claims: 10 }
+      ? {
+          url: urlInput.trim() || "https://example.com/article",
+          max_claims: 10,
+          ...(curlGoal ? { goal: curlGoal } : {}),
+        }
       : inputMode === "raw_text"
         ? {
           raw_text:
             rawTextInput.trim() ||
             "Global renewable electricity capacity grew by nearly 50% in 2023.",
           max_claims: 10,
+          ...(curlGoal ? { goal: curlGoal } : {}),
         }
         : {
           pdf_base64: "<base64-encoded PDF bytes>",
@@ -689,6 +751,7 @@ export function VeriScrapeWorkbench() {
             <div
               className="inline-flex items-center gap-1.5 rounded border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1 font-mono text-xs text-[#09090B]"
               aria-label="SSE stream status"
+              title="Server-Sent Events live pipeline trace (reconnecting during a new run initialization; falls back to the REST response if the stream closes)."
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${sseConnected ? "bg-emerald-600" : "bg-zinc-400"
@@ -705,27 +768,29 @@ export function VeriScrapeWorkbench() {
               aria-label="API telemetry"
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${result.cacheStatus === "HIT"
+                className={`h-1.5 w-1.5 rounded-full ${result?.cacheStatus === "HIT"
                     ? "bg-emerald-600"
-                    : result.cacheStatus === "MISS"
+                    : result?.cacheStatus === "MISS"
                       ? "bg-[#09090B]"
                       : "bg-zinc-400"
                   }`}
                 aria-hidden="true"
               />
               <SplitFlapValue
-                value={`${result.latencyMs.toLocaleString()} ms`}
+                value={`${(result?.latencyMs ?? 0).toLocaleString()} ms`}
                 isLoading={isLoading}
                 loadingLabels={["- ms", "-- ms", "--- ms"]}
                 delayMs={0}
               />
               <span className="text-[#E4E4E7]">|</span>
               <span className="font-medium">
-                {result.cacheStatus === "HIT"
-                  ? "CACHED"
-                  : result.cacheStatus === "MISS"
-                    ? "LIVE"
-                    : "MOCK"}
+                {!result
+                  ? "IDLE"
+                  : result.cacheStatus === "HIT"
+                    ? "CACHED"
+                    : result.cacheStatus === "MISS"
+                      ? "LIVE"
+                      : "MOCK"}
               </span>
             </div>
           </div>
@@ -755,6 +820,7 @@ export function VeriScrapeWorkbench() {
                   setInputMode("url");
                   setErrorMsg(null);
                   setScrapeBlockedMsg(null);
+                  setResult(null);
                   setCompareResult(null);
                   setActivePresetId(null);
                 }}
@@ -775,6 +841,7 @@ export function VeriScrapeWorkbench() {
                   setInputMode("raw_text");
                   setErrorMsg(null);
                   setScrapeBlockedMsg(null);
+                  setResult(null);
                   setCompareResult(null);
                   setActivePresetId(null);
                 }}
@@ -795,6 +862,7 @@ export function VeriScrapeWorkbench() {
                   setInputMode("pdf");
                   setErrorMsg(null);
                   setScrapeBlockedMsg(null);
+                  setResult(null);
                   setCompareResult(null);
                   setActivePresetId(null);
                 }}
@@ -944,6 +1012,14 @@ export function VeriScrapeWorkbench() {
                 maxLength={400}
                 className="min-w-0 flex-1 rounded border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 font-mono text-xs text-[#09090B] placeholder:text-[#71717A] focus:border-[#09090B] focus:bg-white focus:outline-none"
               />
+              {agentTask.trim() === "" && (
+                <span
+                  data-default-task-hint=""
+                  className="shrink-0 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-900"
+                >
+                  Empty task will default to: Summarize key facts &amp; recommend action
+                </span>
+              )}
             </div>
 
             {/* Bottom action bar: Presets left · Verify / A-B Compare right */}
@@ -1133,8 +1209,8 @@ export function VeriScrapeWorkbench() {
           events={traceEvents}
           connected={sseConnected}
           currentEnvelope={envelope}
-          currentLatencyMs={result.latencyMs}
-          currentCacheStatus={result.cacheStatus}
+          currentLatencyMs={result?.latencyMs ?? 0}
+          currentCacheStatus={result?.cacheStatus ?? "IDLE"}
           isLoading={isLoading}
           resultSeq={resultSeq}
         />
@@ -1146,6 +1222,22 @@ export function VeriScrapeWorkbench() {
             aria-label="Human Trust Report"
             className="space-y-4 lg:col-span-7"
           >
+            {!hasResult && !isLoading ? (
+              <div
+                data-empty-state="trust-report"
+                className="rounded-md border border-dashed border-[#E4E4E7] bg-white p-6"
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold tracking-[-0.02em] text-[#09090B]">
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  No verification run yet
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-[#52525B]">
+                  Enter a URL, paste text, upload a PDF, or load a preset, then
+                  press Verify. Nothing has been scored yet.
+                </p>
+              </div>
+            ) : (
+            <>
             {envelope.security?.injection_detected && (
               <div
                 role="alert"
@@ -1178,6 +1270,44 @@ export function VeriScrapeWorkbench() {
                     </span>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {envelope.goal_alignment === "OFF_TOPIC" && (
+              <div
+                role="status"
+                data-goal-alignment="off-topic"
+                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  <span className="font-mono font-semibold uppercase">
+                    OFF-TOPIC FOR GOAL
+                  </span>{" "}
+                  — the claims are factually accurate but do not answer the
+                  stated agent goal.
+                </span>
+              </div>
+            )}
+
+            {(envelope.internal_contradictions ?? []).length > 0 && (
+              <div
+                data-internal-contradictions=""
+                className="rounded-md border border-amber-200 bg-amber-50/60 px-4 py-3 text-xs text-amber-900"
+              >
+                <div className="mb-1 font-sans text-[11px] font-semibold uppercase tracking-wider">
+                  Internal Consistency Notes
+                </div>
+                <ul className="space-y-1">
+                  {(envelope.internal_contradictions ?? []).map((note, idx) => (
+                    <li key={idx} className="leading-snug">
+                      {note}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 
@@ -1263,7 +1393,12 @@ export function VeriScrapeWorkbench() {
               {envelope.claims.map((claim, claimIndex) => {
                 const badge = getStatusBadgeConfig(claim.status);
                 const StatusIcon = badge.Icon;
-                const isFiltered = claim.status !== "VERIFIED";
+                // SELF_REPORTED / BENIGN_INFO are forwarded with provenance
+                // labels, so they are never "FILTERED FROM AGENT CONTEXT".
+                const isFiltered =
+                  claim.status !== "VERIFIED" &&
+                  claim.status !== "SELF_REPORTED" &&
+                  claim.status !== "BENIGN_INFO";
                 const revealDelayMs = claimIndex * 60;
                 const flashBorderClass =
                   claim.status === "VERIFIED"
@@ -1318,27 +1453,46 @@ export function VeriScrapeWorkbench() {
                         <span className="font-sans text-[11px] text-[#71717A]">
                           Sources:
                         </span>
-                        {claim.sources.map((src) => (
-                          <a
-                            key={src}
-                            href={formatSourceHref(src)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-0.5 font-mono text-[11px] text-[#09090B] transition-colors hover:border-[#09090B] hover:bg-white"
-                          >
-                            <span>{formatSourceLabel(src)}</span>
-                            <ExternalLink
-                              className="h-3 w-3 text-[#71717A]"
-                              aria-hidden="true"
-                            />
-                          </a>
-                        ))}
+                        {claim.sources.map((src) => {
+                          const detail = (claim.source_details ?? []).find(
+                            (d) =>
+                              d.domain.toLowerCase() ===
+                                formatSourceLabel(src).toLowerCase() ||
+                              d.url.toLowerCase() === src.toLowerCase()
+                          );
+                          const citationHref =
+                            detail?.url && /^https?:\/\//i.test(detail.url)
+                              ? detail.url
+                              : formatSourceHref(src);
+                          return (
+                            <a
+                              key={src}
+                              href={citationHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={
+                                detail?.snippet ||
+                                detail?.title ||
+                                `Open ${formatSourceLabel(src)}`
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-0.5 font-mono text-[11px] text-[#09090B] transition-colors hover:border-[#09090B] hover:bg-white"
+                            >
+                              <span>{formatSourceLabel(src)}</span>
+                              <ExternalLink
+                                className="h-3 w-3 text-[#71717A]"
+                                aria-hidden="true"
+                              />
+                            </a>
+                          );
+                        })}
                       </div>
                     )}
                   </article>
                 );
               })}
             </div>
+            </>
+            )}
           </section>
 
           {/* RIGHT: AI Agent Firewall Output (Sticky Dark Inspector) */}
@@ -1347,6 +1501,22 @@ export function VeriScrapeWorkbench() {
             className="lg:col-span-5"
           >
             <div className="lg:sticky lg:top-16 space-y-4">
+            {!hasResult && !isLoading ? (
+              <div
+                data-empty-state="firewall-output"
+                className="rounded-md border border-dashed border-[#E4E4E7] bg-white p-4"
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#52525B]">
+                  <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                  AI Agent Firewall Output
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-[#52525B]">
+                  The clean agent context, full TrustEnvelope JSON and cURL
+                  command appear here after a verification run.
+                </p>
+              </div>
+            ) : (
+            <>
               <div className="overflow-hidden rounded-md border border-[#E4E4E7] bg-[#0C0C0E] text-zinc-100">
                 {/* Inspector Header + Accessible Tabs */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3 pt-2.5">
@@ -1478,7 +1648,9 @@ export function VeriScrapeWorkbench() {
                           aria-hidden="true"
                         />
                         <span>
-                          No threats detected — raw input passed integrity check
+                          {envelope.claims.length === 0
+                            ? "No threats detected — no verifiable factual claims found (unscored)"
+                            : "No threats detected — raw input passed integrity check"}
                         </span>
                       </div>
                     ) : (
@@ -1565,9 +1737,13 @@ export function VeriScrapeWorkbench() {
                         />
                         <span>
                           {verifiedCount > 0
-                            ? `All ${verifiedCount} claim${
-                                verifiedCount === 1 ? "" : "s"
-                              } verified & cited`
+                            ? citedVerifiedCount > 0
+                              ? `All ${verifiedCount} claim${
+                                  verifiedCount === 1 ? "" : "s"
+                                } verified & cited`
+                              : `${verifiedCount} claim${
+                                  verifiedCount === 1 ? "" : "s"
+                                } verified (no inline citations)`
                             : "No verifiable claims forwarded"}
                         </span>
                       </div>
@@ -1602,6 +1778,8 @@ export function VeriScrapeWorkbench() {
                   </div>
                 </div>
               </div>
+            </>
+            )}
             </div>
           </aside>
         </div>

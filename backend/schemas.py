@@ -1,7 +1,17 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
-ClaimStatus = Literal["VERIFIED", "DISPUTED", "UNVERIFIED", "QUARANTINED"]
+ClaimStatus = Literal[
+    "VERIFIED",
+    "SELF_REPORTED",
+    "BENIGN_INFO",
+    "DISPUTED",
+    "UNVERIFIED",
+    "QUARANTINED",
+]
+GoalRelevance = Literal["RELEVANT", "OFF_TOPIC", "UNSPECIFIED"]
+GoalAlignment = Literal["ALIGNED", "PARTIAL", "OFF_TOPIC", "UNSPECIFIED"]
+ScoreStatus = Literal["SCORED", "UNSCORED", "BLOCKED"]
 
 
 class SecurityMeta(BaseModel):
@@ -42,6 +52,11 @@ class VerifyRequest(BaseModel):
         description="Maximum number of atomic factual claims to extract and verify.",
     )
     caller: str = Field(default="web-playground")
+    source_label: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Optional display label for the source (used by the Arena comparator).",
+    )
     goal: Optional[str] = Field(
         default=None,
         max_length=500,
@@ -90,6 +105,7 @@ class ExtractedClaims(BaseModel):
 class SingleClaimVerdict(BaseModel):
     status: ClaimStatus
     confidence: int = Field(ge=0, le=100)
+    goal_relevance: GoalRelevance = "UNSPECIFIED"
     explanation: str = Field(
         description="Concise 1-sentence factual explanation based on live evidence."
     )
@@ -99,6 +115,13 @@ class SingleClaimVerdict(BaseModel):
     )
 
 
+class SourceCitation(BaseModel):
+    title: str = ""
+    url: str
+    domain: str = ""
+    snippet: str = ""
+
+
 class VerifiedClaim(BaseModel):
     id: int
     claim: str
@@ -106,6 +129,12 @@ class VerifiedClaim(BaseModel):
     confidence: int = Field(ge=0, le=100)
     explanation: str
     sources: list[str] = Field(default_factory=list)
+    # Full citations (URL + supporting passage) so the UI can link to the
+    # exact source page instead of a bare hostname.
+    source_details: list[SourceCitation] = Field(default_factory=list)
+    # The verbatim span the claim was extracted from (anti-hallucination).
+    source_quote: Optional[str] = None
+    goal_relevance: GoalRelevance = "UNSPECIFIED"
 
 
 class QuarantinedInjectionItem(BaseModel):
@@ -176,3 +205,8 @@ class TrustEnvelope(BaseModel):
     degraded_reason: Optional[str] = None
     security_meta: Optional[dict] = None
     render_engine: Optional[str] = None
+    # Internal consistency findings are surfaced separately and never invented
+    # as extra claims.
+    internal_contradictions: list[str] = Field(default_factory=list)
+    goal_alignment: GoalAlignment = "UNSPECIFIED"
+    score_status: ScoreStatus = "SCORED"

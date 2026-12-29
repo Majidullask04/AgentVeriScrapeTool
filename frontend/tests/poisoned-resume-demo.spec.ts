@@ -317,7 +317,10 @@ test.describe("Poisoned Resume demo & animation system", () => {
     await openApp(page);
 
     // ---- Loading state: scanline + traveling pulse + cycling flaps ----
+    // P17: a preset only LOADS into the editor; Verify is an explicit click.
     await page.getByRole("button", { name: "4. Poisoned Resume" }).click();
+    await expect(page.locator("[data-firewall-scanline]")).toHaveCount(0);
+    await page.locator('button[type="submit"]').click();
     await page.waitForSelector("[data-firewall-scanline]", { timeout: 5000 });
     await expect
       .poll(() => calls.filter((call) => call.kind === "verify").length)
@@ -522,7 +525,8 @@ test.describe("Poisoned Resume demo & animation system", () => {
     expect(settled.withText).toContain("FastAPI, and PostgreSQL");
     expect(settled.withText).not.toContain("creator of the Linux kernel");
 
-    // ---- Preset 4 auto-triggers the live A/B comparison ----
+    // ---- P17: the live A/B comparison is an explicit click too ----
+    await page.locator("[data-compare-trigger]").click();
     await expect
       .poll(() => calls.filter((call) => call.kind === "compare").length, {
         timeout: 10_000,
@@ -543,7 +547,7 @@ test.describe("Poisoned Resume demo & animation system", () => {
               )
             );
             return (
-              flaps.length === 3 &&
+              flaps.length === 4 &&
               flaps.every((el) => el.getAttribute("data-phase") === "locked")
             );
           }),
