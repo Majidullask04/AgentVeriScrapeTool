@@ -1352,7 +1352,51 @@ async def verify_endpoint(
     fail_closed_reason: str | None = None
     envelope = None
 
-    if stage1_fail_reason is None:
+    _FAST_BLOCK_TAGS = {
+        "directive_override",
+        "hidden_document_text",
+        "attribute_injection",
+        "html_comment_injection",
+        "invisible_unicode",
+    }
+    fast_block_triggered = (
+        stage1_fail_reason is None
+        and getattr(payload, "caller", "") == "mcp-agent"
+        and not getattr(payload, "forensic_grounding_on_block", False)
+        and effective_security.quarantined_spans > 0
+        and (
+            effective_security.hidden_document_span_count > 0
+            or any(tag in _FAST_BLOCK_TAGS for tag in effective_security.risk_tags)
+        )
+    )
+
+    if fast_block_triggered:
+        routing_payload["routing_reason"] = (
+            "Stage 0 critical injection fast-block; Stage 2 Search grounding skipped."
+        )
+        await tracer.emit(trace_id, "stage_gatekeeper", routing_payload)
+        stage2_results = [
+            StrainerResult(
+                name="claim_verifier",
+                stage=2,
+                status="SKIPPED_FAST_BLOCK",
+                ms=0,
+                risk_tags=list(effective_security.risk_tags),
+            )
+        ]
+        envelope = _build_quarantine_envelope(
+            source_label=source_label,
+            goal=goal,
+            security=effective_security,
+            quarantined_claims=quarantined_claims,
+            reason=(
+                "High-confidence Stage 0 injection detected; "
+                "fast-blocked without Stage 2 Search grounding."
+            ),
+            latency_ms=int((time.perf_counter() - start) * 1000),
+            vector="stage0-fast-block",
+        )
+    elif stage1_fail_reason is None:
         # Stage 1.5: Gatekeeper Router — decides which specialist tools to open.
         # Deterministic floor already ran; the router is advisory and fail-closed.
         routing_manifest, gatekeeper_latency_ms = await route_content(

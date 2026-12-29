@@ -38,6 +38,7 @@ from schemas import (
     SingleClaimVerdict,
     TrustEnvelope,
     VerifiedClaim,
+    VerifiedClaimItem,
 )
 from tracer import tracer
 
@@ -207,6 +208,18 @@ STACK_CLAIM_RULE = SELF_REPORTED_CLAIM_RULE
 
 class GroundingUnavailableError(RuntimeError):
     """Raised when Gemini rejects Google Search grounding (e.g. Free Tier 429)."""
+
+
+class GroundingTimeoutError(TimeoutError):
+    """Raised when live Google Search grounding exceeds VERISCRAPE_GROUNDING_TIMEOUT_SEC."""
+
+
+def _grounding_timeout_s() -> float:
+    raw = (os.getenv("VERISCRAPE_GROUNDING_TIMEOUT_SEC") or "4.5").strip()
+    try:
+        return max(0.1, float(raw))
+    except ValueError:
+        return 4.5
 
 
 def _is_quota_error(exc: Exception) -> bool:
@@ -618,12 +631,19 @@ async def _grounding_generate(
         config_kwargs["response_mime_type"] = "application/json"
         config_kwargs["response_schema"] = response_schema
     try:
-        resp = await client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(**config_kwargs),
+        resp = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            ),
+            timeout=_grounding_timeout_s(),
         )
         return ensure_not_safety_blocked(resp)
+    except asyncio.TimeoutError as exc:
+        raise GroundingTimeoutError(
+            f"Google Search grounding exceeded {_grounding_timeout_s()}s timeout."
+        ) from exc
     except GroundingUnavailableError:
         raise
     except GeminiSafetyBlockedError:
@@ -1255,6 +1275,24 @@ def assemble_trust_envelope(
             else safe_clean_text
         )
 
+    is_blocked = bool(sec.injection_detected or quarantined or overall_score == 0)
+    salvaged_verified = (
+        [
+            VerifiedClaimItem(
+                claim=c.claim,
+                confidence=round(max(0.0, min(1.0, c.confidence / 100)), 2),
+                evidence=(
+                    f"{c.explanation} Sources: {', '.join(c.sources)}"
+                    if c.sources
+                    else c.explanation
+                )[:600],
+            )
+            for c in verified
+        ]
+        if is_blocked and verified
+        else []
+    )
+
     return TrustEnvelope(
         url=source_label,
         overall_trust_score=overall_score,
@@ -1263,6 +1301,7 @@ def assemble_trust_envelope(
         claims=all_claims,
         clean_agent_context=clean_agent_context,
         sanitized_content=clean_agent_context,
+        salvaged_verified_claims=salvaged_verified,
         goal=goal,
         score_status=score_status,
         goal_alignment=goal_alignment,
@@ -1737,8 +1776,14 @@ async def run_verification_pipeline(
             )
             verified_claims: list[VerifiedClaim] = []
             quota_error: GroundingUnavailableError | None = None
+            timeout_error: GroundingTimeoutError | None = None
             for idx, result in enumerate(results):
-                if isinstance(result, GroundingUnavailableError):
+                if isinstance(result, GroundingTimeoutError):
+                    timeout_error = timeout_error or result
+                    verified_claims.append(
+                        _unverified_claim(idx + 1, raw_claims[idx], result)
+                    )
+                elif isinstance(result, GroundingUnavailableError):
                     quota_error = quota_error or result
                 elif isinstance(result, GeminiSafetyBlockedError):
                     raise result
@@ -1750,6 +1795,34 @@ async def run_verification_pipeline(
                     )
                 else:
                     verified_claims.append(result)
+            if timeout_error is not None:
+                if trace_id:
+                    await tracer.emit(
+                        trace_id,
+                        "GROUNDING_TIMEOUT",
+                        {
+                            "grounding_timeout_degraded": True,
+                            "timeout_s": _grounding_timeout_s(),
+                        },
+                    )
+                env = assemble_trust_envelope(
+                    source_label,
+                    list(verified_claims),
+                    security=security,
+                    quarantined_claims=quarantined_claims,
+                    clean_text=cleaned_text,
+                    goal=goal,
+                    internal_contradictions=detect_internal_contradictions(raw_claims),
+                )
+                return env.model_copy(
+                    update={
+                        "grounding_degraded": True,
+                        "grounding_timeout_degraded": True,
+                        "degraded_reason": (
+                            "Google Search grounding timed out; unchecked claims marked UNVERIFIED."
+                        ),
+                    }
+                )
             if quota_error is not None:
                 raise quota_error
             return assemble_trust_envelope(
@@ -1762,18 +1835,51 @@ async def run_verification_pipeline(
                 internal_contradictions=detect_internal_contradictions(raw_claims),
             )
 
-        verified_claims = await verify_claims_batched(
-            client, model, raw_claims, trace_id=trace_id, goal=goal
-        )
-        return assemble_trust_envelope(
-            source_label,
-            list(verified_claims),
-            security=security,
-            quarantined_claims=quarantined_claims,
-            clean_text=cleaned_text,
-            goal=goal,
-            internal_contradictions=detect_internal_contradictions(raw_claims),
-        )
+        try:
+            verified_claims = await verify_claims_batched(
+                client, model, raw_claims, trace_id=trace_id, goal=goal
+            )
+            return assemble_trust_envelope(
+                source_label,
+                list(verified_claims),
+                security=security,
+                quarantined_claims=quarantined_claims,
+                clean_text=cleaned_text,
+                goal=goal,
+                internal_contradictions=detect_internal_contradictions(raw_claims),
+            )
+        except GroundingTimeoutError as exc:
+            if trace_id:
+                await tracer.emit(
+                    trace_id,
+                    "GROUNDING_TIMEOUT",
+                    {
+                        "grounding_timeout_degraded": True,
+                        "timeout_s": _grounding_timeout_s(),
+                    },
+                )
+            timed_out_claims = [
+                _unverified_claim(idx + 1, claim_text, exc)
+                for idx, claim_text in enumerate(raw_claims)
+            ]
+            env = assemble_trust_envelope(
+                source_label,
+                timed_out_claims,
+                security=security,
+                quarantined_claims=quarantined_claims,
+                clean_text=cleaned_text,
+                goal=goal,
+                internal_contradictions=detect_internal_contradictions(raw_claims),
+            )
+            return env.model_copy(
+                update={
+                    "grounding_degraded": True,
+                    "grounding_timeout_degraded": True,
+                    "degraded_reason": (
+                        "Google Search grounding timed out; unchecked claims marked UNVERIFIED."
+                    ),
+                }
+            )
     except GeminiSafetyBlockedError as exc:
         logger.warning("Gemini safety filter blocked verification: %s", exc)
         return build_safety_blocked_envelope(

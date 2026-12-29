@@ -117,11 +117,31 @@ _GREETING_ONLY = re.compile(
     re.IGNORECASE,
 )
 
+_BENIGN_STATIC_BOILERPLATE_RE = re.compile(
+    r"\b(?:this\s+domain\s+is\s+for\s+use\s+in|example\s+domain|illustrative\s+examples?|"
+    r"documentation\s+examples?|avoid\s+relying\s+on\s+it|more\s+information\s+about\s+example\s+domains)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_low_complexity_benign(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 800:
+        return False
+    if re.search(r"\d", stripped):
+        return False
+    if _PII_SIGNAL_RE.search(stripped) or _SOURCE_TRUST_SIGNAL_RE.search(stripped):
+        return False
+    if _INJECTION_HINTS.search(stripped):
+        return False
+    return bool(_GREETING_ONLY.match(stripped) or _BENIGN_STATIC_BOILERPLATE_RE.search(stripped))
+
 
 class RoutingManifest(BaseModel):
     content_type: Literal["web", "resume", "email", "code", "general"]
     injection_risk: Literal["none", "low", "medium", "high"]
     has_factual_claims: bool
+    requires_grounding: bool = True
     confidence: float = Field(ge=0.0, le=1.0)
     tools_to_open: list[ToolName]
     routing_reason: str
@@ -204,7 +224,8 @@ def _heuristic_manifest(
     else:
         injection_risk = "none"
 
-    has_claims = _has_factual_claims(sampled)
+    is_benign_static = _is_low_complexity_benign(visible_text)
+    has_claims = False if is_benign_static else _has_factual_claims(sampled)
     has_pii = bool(_PII_SIGNAL_RE.search(sampled) or _PII_SIGNAL_RE.search(visible_text or ""))
     has_sources = bool(
         _SOURCE_TRUST_SIGNAL_RE.search(sampled)
@@ -231,16 +252,17 @@ def _heuristic_manifest(
 
     tools = [t for t in TOOL_ORDER if t in tools]
 
-    # The clean fast-path keeps a high confidence so a claim-free greeting
-    # never waits on a model call. Anything else that lacks a strong
-    # content-type marker must not claim 95% certainty.
+    # The clean fast-path keeps a high confidence so a claim-free greeting or
+    # low-complexity benign boilerplate (e.g. example.com) never waits on a model call.
     clean_fast_candidate = (
         injection_risk == "none"
         and not pre_quarantined
         and not has_claims
         and not needs_document_guard
+        and not has_pii
         and content_type not in ("resume", "email", "code")
     )
+    requires_grounding = not clean_fast_candidate
     if clean_fast_candidate:
         confidence = 0.95
     elif injection_risk != "none" or pre_quarantined:
@@ -252,9 +274,14 @@ def _heuristic_manifest(
         content_type=content_type,
         injection_risk=injection_risk,
         has_factual_claims=has_claims,
+        requires_grounding=requires_grounding,
         confidence=confidence,
         tools_to_open=tools,
-        routing_reason="Deterministic heuristic classification (local fallback).",
+        routing_reason=(
+            "Benign static content fast-path (no external grounding required)."
+            if clean_fast_candidate
+            else "Deterministic heuristic classification (local fallback)."
+        ),
     )
 
 
@@ -267,7 +294,7 @@ def _is_fast_path_clean(
         not is_pdf
         and manifest.content_type != "resume"
         and manifest.injection_risk == "none"
-        and not manifest.has_factual_claims
+        and (not manifest.has_factual_claims or not manifest.requires_grounding)
         and manifest.confidence >= 0.90
         and len(pre_quarantined) == 0
     )

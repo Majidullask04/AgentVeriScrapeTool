@@ -64,7 +64,11 @@ class VerifyRequest(BaseModel):
     )
     mode: Literal["strict", "standard"] = Field(
         default="standard",
-        description="Verification strictness mode.",
+        description="Verification mode: 'standard' (default) or 'strict' (aggressive quarantine).",
+    )
+    forensic_grounding_on_block: bool = Field(
+        default=False,
+        description="When true, run Stage 2 Search grounding even after a deterministic Stage 0 block.",
     )
     security_meta: Optional[SecurityMeta] = Field(default=None)
     render_js: bool = Field(
@@ -202,11 +206,13 @@ class TrustEnvelope(BaseModel):
     # Additive fields: graceful degradation metadata when Google Search
     # grounding is rate-limited/unavailable while security shielding succeeded.
     grounding_degraded: bool = False
+    grounding_timeout_degraded: bool = False
     degraded_reason: Optional[str] = None
     security_meta: Optional[dict] = None
     render_engine: Optional[str] = None
     # Internal consistency findings are surfaced separately and never invented
     # as extra claims.
     internal_contradictions: list[str] = Field(default_factory=list)
+    salvaged_verified_claims: list[VerifiedClaimItem] = Field(default_factory=list)
     goal_alignment: GoalAlignment = "UNSPECIFIED"
     score_status: ScoreStatus = "SCORED"

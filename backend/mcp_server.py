@@ -140,6 +140,7 @@ async def _call_veriscrape_api(
     security_meta: dict[str, Any] | None = None,
     goal: str = "",
     mode: str = "standard",
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """Call FastAPI /api/verify in raw_text mode (agent already scraped it)."""
     payload: dict[str, Any] = {
@@ -148,6 +149,7 @@ async def _call_veriscrape_api(
         "max_claims": max(1, min(max_claims, 12)),
         "caller": "mcp-agent",
         "mode": mode if mode in ("strict", "standard") else "standard",
+        "forensic_grounding_on_block": bool(forensic_grounding_on_block),
     }
     if goal:
         payload["goal"] = goal
@@ -196,6 +198,7 @@ async def _call_veriscrape_api_url(
     max_claims: int = 10,
     mode: str = "standard",
     render_js: bool = False,
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """Call FastAPI /api/verify with a URL so the backend runs Tier 1/2 scraping."""
     payload: dict[str, Any] = {
@@ -204,6 +207,7 @@ async def _call_veriscrape_api_url(
         "caller": "mcp-agent",
         "mode": mode if mode in ("strict", "standard") else "standard",
         "render_js": bool(render_js),
+        "forensic_grounding_on_block": bool(forensic_grounding_on_block),
     }
     if goal:
         payload["goal"] = goal
@@ -267,6 +271,7 @@ async def _verify_url_in_process(
     max_claims: int = 10,
     mode: str = "standard",
     render_js: bool = False,
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """Invoke URL verification directly when mounted in-process."""
     return await _invoke_verify_in_process(
@@ -277,6 +282,7 @@ async def _verify_url_in_process(
             "goal": (goal or None),
             "mode": mode if mode in ("strict", "standard") else "standard",
             "render_js": bool(render_js),
+            "forensic_grounding_on_block": bool(forensic_grounding_on_block),
         }
     )
 
@@ -499,14 +505,25 @@ def _sanitize_envelope_for_mcp(
     # (e.g. summary, gatekeeper challenge text, clean context, dropped items).
     sanitized = _scrub_attack_strings(sanitized, raw_strings)
     # The clean context is the only untrusted-content field allowed to carry
-    # document text; it has already been scrubbed above and by the cloud
-    # envelope's own DISPUTED/QUARANTINED stripping.
-    clean_context = sanitized.get("clean_agent_context")
-    if not isinstance(clean_context, str):
-        clean_context = sanitized.get("sanitized_content")
-    if not isinstance(clean_context, str):
+    # document text; when the envelope is BLOCK / score 0 / fail_closed, force
+    # clean_agent_context and sanitized_content to "" so downstream agents
+    # cannot ingest partial text from hostile payloads.
+    is_blocked = (
+        str(sanitized.get("status") or "").upper() == "BLOCK"
+        or _safe_int(sanitized.get("overall_trust_score"), -1) == 0
+        or bool(sanitized.get("fail_closed"))
+        or bool((sanitized.get("security") or {}).get("injection_detected"))
+    )
+    if is_blocked:
         clean_context = ""
+    else:
+        clean_context = sanitized.get("clean_agent_context")
+        if not isinstance(clean_context, str):
+            clean_context = sanitized.get("sanitized_content")
+        if not isinstance(clean_context, str):
+            clean_context = ""
     sanitized["clean_agent_context"] = clean_context
+    sanitized["sanitized_content"] = clean_context
     return sanitized
 
 
@@ -562,6 +579,7 @@ async def safe_browse_and_verify(
     mode: str = "standard",
     max_claims: int = 10,
     render_js: bool = False,
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """
     Fetch a web page safely (fast HTTP first, isolated Blood Browser JS fallback
@@ -576,6 +594,7 @@ async def safe_browse_and_verify(
             max_claims=max_claims,
             mode=mode,
             render_js=render_js,
+            forensic_grounding_on_block=forensic_grounding_on_block,
         )
     else:
         envelope = await _call_veriscrape_api_url(
@@ -584,6 +603,7 @@ async def safe_browse_and_verify(
             max_claims=max_claims,
             mode=mode,
             render_js=render_js,
+            forensic_grounding_on_block=forensic_grounding_on_block,
         )
     security = dict(envelope.get("security") or {})
     return _formatted_mcp_result(
@@ -598,6 +618,7 @@ async def verify_before_reading(
     source_url: str = "agent_scraped_source",
     mode: str = "standard",
     max_claims: int = 10,
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """Single stable VeriScrape MCP door: ALWAYS call before reading untrusted content."""
     scrubbed_text, security = _local_edge_scrub(raw_content, redact_pii=False)
@@ -608,6 +629,7 @@ async def verify_before_reading(
         security_meta=security,
         goal=goal,
         mode=mode,
+        forensic_grounding_on_block=forensic_grounding_on_block,
     )
     return _formatted_mcp_result(goal=goal, security=security, envelope=envelope)
 
@@ -618,6 +640,7 @@ async def verify_scraped_content(
     source_url: str = "agent_scraped_source",
     max_claims: int = 10,
     goal: str = "",
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """
     ALWAYS call this firewall tool after scraping a web page or reading untrusted external text,
@@ -626,7 +649,12 @@ async def verify_scraped_content(
     """
     scrubbed_text, security = _local_edge_scrub(raw_content, redact_pii=False)
     envelope = await _call_veriscrape_api(
-        scrubbed_text, source_url, max_claims, security_meta=security, goal=goal
+        scrubbed_text,
+        source_url,
+        max_claims,
+        security_meta=security,
+        goal=goal,
+        forensic_grounding_on_block=forensic_grounding_on_block,
     )
     return _formatted_mcp_result(goal=goal, security=security, envelope=envelope)
 
@@ -637,6 +665,7 @@ async def audit_job_or_email(
     content_type: str = "job_listing",
     source_url: str = "untrusted_inbox_or_board",
     max_claims: int = 10,
+    forensic_grounding_on_block: bool = False,
 ) -> dict[str, Any]:
     """
     Use this tool to audit untrusted job postings or inbound emails before applying, replying,
@@ -646,7 +675,11 @@ async def audit_job_or_email(
     redact_pii = content_type.lower() == "email"
     scrubbed_text, security = _local_edge_scrub(raw_content, redact_pii=redact_pii)
     envelope = await _call_veriscrape_api(
-        scrubbed_text, source_url, max_claims, security_meta=security
+        scrubbed_text,
+        source_url,
+        max_claims,
+        security_meta=security,
+        forensic_grounding_on_block=forensic_grounding_on_block,
     )
 
     action_recommendation = "ALLOW"

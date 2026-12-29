@@ -441,6 +441,14 @@ def finalize_trust_envelope(
         else envelope.security
     )
 
+    is_blocked = (
+        status == "BLOCK"
+        or envelope.overall_trust_score == 0
+        or fail_closed
+    )
+    final_clean_context = envelope.clean_agent_context or ""
+    salvaged_verified = verified if is_blocked and verified else list(envelope.salvaged_verified_claims or [])
+
     return envelope.model_copy(
         update={
             "security": security,
@@ -449,7 +457,9 @@ def finalize_trust_envelope(
             "latency_ms": int(latency_ms),
             "goal": goal,
             "source": source_label,
-            "sanitized_content": envelope.clean_agent_context or "",
+            "clean_agent_context": final_clean_context,
+            "sanitized_content": final_clean_context,
+            "salvaged_verified_claims": salvaged_verified,
             "verified_claims": verified,
             "disputed_claims": disputed,
             "quarantined_injections": [
@@ -461,6 +471,7 @@ def finalize_trust_envelope(
             "trace_steps": trace_steps,
             "gatekeeper_notice": notice,
             "grounding_degraded": bool(envelope.grounding_degraded),
+            "grounding_timeout_degraded": bool(envelope.grounding_timeout_degraded),
             "degraded_reason": envelope.degraded_reason,
         }
     )
