@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "VeriScrape — Fact-Verification Firewall for AI Agents",
+  title: "AgentVeriScrapeTool — Fact-Verification Firewall for AI Agents",
   description:
     "Real-time claim extraction, Google Search grounding, and context firewall for AI agents.",
 };

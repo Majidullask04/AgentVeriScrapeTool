@@ -672,7 +672,7 @@ export function VeriScrapeWorkbench() {
                 aria-hidden="true"
               />
               <span className="text-sm font-semibold tracking-[-0.02em] text-[#09090B]">
-                VeriScrape
+                AgentVeriScrapeTool
               </span>
             </div>
             <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[11px] text-[#52525B]">
