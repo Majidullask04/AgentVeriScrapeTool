@@ -3,6 +3,7 @@ import base64
 import hashlib
 import inspect
 import json
+import logging
 import os
 import secrets as py_secrets
 import threading
@@ -67,7 +68,7 @@ from strainers.orchestrator import (
     run_stage1_strainers,
     run_stage2_strainers,
 )
-from mcp_server import mcp as mcp_server
+from mcp_server import _use_in_process as _mcp_use_in_process, mcp as mcp_server
 
 load_dotenv()
 
@@ -191,8 +192,8 @@ app.add_middleware(
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["X-Latency-Ms", "X-Cache-Status"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Mcp-Session-Id", "*"],
+    expose_headers=["X-Latency-Ms", "X-Cache-Status", "Mcp-Session-Id"],
 )
 
 # Stage 1: In-memory 1-hour TTL cache (maxsize=100)
@@ -220,17 +221,64 @@ def _configured_api_key() -> str:
     return raw
 
 
+_MCP_ACCESS_LOGGER = logging.getLogger("veriscrape.mcp.access")
+_MCP_TOKEN_PLACEHOLDERS = {
+    "",
+    "changeme",
+    "none",
+    "null",
+    "your_veriscrape_mcp_token_here",
+    "replace_with_strong_mcp_bearer_token",
+}
+
+
 def _configured_mcp_token() -> str:
     raw = (os.getenv("VERISCRAPE_MCP_TOKEN") or "").strip()
-    if raw.lower() in {
-        "",
-        "changeme",
-        "none",
-        "null",
-        "your_veriscrape_mcp_token_here",
-    }:
+    if raw.lower() in _MCP_TOKEN_PLACEHOLDERS:
         return ""
     return raw
+
+
+def _configured_mcp_tokens() -> dict[str, str]:
+    """Return client_id -> Bearer token map from VERISCRAPE_MCP_TOKENS (+ legacy fallback)."""
+    tokens: dict[str, str] = {}
+    raw_json = (os.getenv("VERISCRAPE_MCP_TOKENS") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for client_id, tok in parsed.items():
+                    cid = str(client_id).strip()
+                    val = str(tok or "").strip()
+                    if cid and val and val.lower() not in _MCP_TOKEN_PLACEHOLDERS:
+                        tokens[cid] = val
+        except Exception:
+            pass
+    legacy = _configured_mcp_token()
+    if legacy and "default" not in tokens:
+        tokens["default"] = legacy
+    return tokens
+
+
+def _authenticate_mcp_token(provided: str, token_map: dict[str, str]) -> Optional[str]:
+    """Constant-time lookup returning the matching client_id or None."""
+    if not provided:
+        return None
+    for client_id, expected in token_map.items():
+        if py_secrets.compare_digest(provided, expected):
+            return client_id
+    return None
+
+
+def _extract_client_ip(request: FastAPIRequest) -> str:
+    """Extract real client IP from X-Forwarded-For (Cloud Run proxy) or client.host."""
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        for part in xff.split(","):
+            ip = part.strip()
+            if ip:
+                return ip
+    return getattr(request.client, "host", None) or "unknown"
 
 
 def _configured_stream_token() -> str:
@@ -317,14 +365,36 @@ def _is_protected_post_path(path: str) -> bool:
 @app.middleware("http")
 async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
     path = request.url.path
+    is_mcp_call = request.method != "OPTIONS" and path.startswith("/mcp")
+    t0 = time.perf_counter() if is_mcp_call else 0.0
 
-    # Remote MCP Streamable HTTP auth: optional Bearer token for /mcp.
-    if path.startswith("/mcp"):
-        mcp_token = _configured_mcp_token()
-        if mcp_token:
+    def _emit_mcp_log(status_code: int) -> None:
+        if not is_mcp_call:
+            return
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        _MCP_ACCESS_LOGGER.info(
+            json.dumps(
+                {
+                    "event": "mcp_request",
+                    "caller_id": getattr(request.state, "mcp_caller", "anonymous"),
+                    "method": request.method,
+                    "path": path,
+                    "status_code": status_code,
+                    "latency_ms": elapsed_ms,
+                }
+            )
+        )
+
+    # Remote MCP Streamable HTTP auth: per-client Bearer tokens (skip CORS preflight).
+    if is_mcp_call:
+        token_map = _configured_mcp_tokens()
+        if token_map:
             auth = (request.headers.get("authorization") or "").strip()
             provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not provided or not py_secrets.compare_digest(provided, mcp_token):
+            caller_id = _authenticate_mcp_token(provided, token_map)
+            if caller_id is None:
+                request.state.mcp_caller = "unauthenticated"
+                _emit_mcp_log(401)
                 return JSONResponse(
                     status_code=401,
                     content={
@@ -332,6 +402,9 @@ async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
                         "message": "Valid Bearer token required for /mcp.",
                     },
                 )
+            request.state.mcp_caller = caller_id
+        else:
+            request.state.mcp_caller = "anonymous"
 
     # Optional API key protection for /api/* (SSE has its own stream token).
     if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/stream":
@@ -351,10 +424,16 @@ async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
                     },
                 )
 
-    if request.method == "POST" and _is_protected_post_path(path):
-        client_ip = getattr(request.client, "host", None) or "unknown"
-        if not _check_rate_limit(client_ip):
+    is_mcp_post = request.method == "POST" and path.startswith("/mcp")
+    if (request.method == "POST" and _is_protected_post_path(path)) or is_mcp_post:
+        bucket_key = (
+            f"mcp:{getattr(request.state, 'mcp_caller', 'anonymous')}"
+            if is_mcp_post
+            else f"ip:{_extract_client_ip(request)}"
+        )
+        if not _check_rate_limit(bucket_key):
             limit, window = _rate_limit_settings()
+            _emit_mcp_log(429)
             return JSONResponse(
                 status_code=429,
                 content={
@@ -372,7 +451,9 @@ async def api_key_and_rate_limit_middleware(request: FastAPIRequest, call_next):
                     },
                 },
             )
-    return await call_next(request)
+    response = await call_next(request)
+    _emit_mcp_log(response.status_code)
+    return response
 
 
 def _request_run_id(request: FastAPIRequest | None) -> str:
@@ -799,6 +880,27 @@ async def health():
         "status": "ok",
         "service": "veriscrape-api",
         "model": os.getenv("GEMINI_MODEL") or DEFAULT_MODEL,
+        "mcp_mounted": True,
+        "mcp_auth_clients": len(_configured_mcp_tokens()),
+        "in_process_mcp": _mcp_use_in_process(),
+    }
+
+
+@app.get("/.well-known/mcp.json")
+async def well_known_mcp():
+    """Public MCP discovery manifest for remote Streamable HTTP clients."""
+    return {
+        "name": "VeriScrape Firewall",
+        "transport": "streamable-http",
+        "endpoint": "/mcp",
+        "auth": {"type": "bearer", "header": "Authorization"},
+        "tools": [
+            "safe_browse_and_verify",
+            "verify_before_reading",
+            "verify_scraped_content",
+            "audit_job_or_email",
+        ],
+        "health": "/health",
     }
 
 

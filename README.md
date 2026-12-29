@@ -256,7 +256,7 @@ Example Cursor / MCP client remote config:
 {
   "mcpServers": {
     "veriscrape-remote": {
-      "url": "https://veriscrape-api-201824382292.asia-south1.run.app/mcp",
+      "url": "https://veriscrape-api-xokhntd5la-el.a.run.app/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_VERISCRAPE_MCP_TOKEN"
       }
@@ -280,7 +280,7 @@ VERISCRAPE_API_URL=http://localhost:8000 python mcp_server.py
       "command": "/absolute/path/to/VeriScrape/backend/.venv/bin/python",
       "args": ["/absolute/path/to/VeriScrape/backend/mcp_server.py"],
       "env": {
-        "VERISCRAPE_API_URL": "https://veriscrape-api-201824382292.asia-south1.run.app"
+        "VERISCRAPE_API_URL": "https://veriscrape-api-xokhntd5la-el.a.run.app"
       }
     }
   }
@@ -371,26 +371,38 @@ gcloud run deploy veriscrape-blood-browser \
 ### Step 2 — Deploy VeriScrape API + Remote MCP (Single Process)
 
 ```bash
+# 1. Store secrets once in Google Secret Manager (never pass raw keys in --set-env-vars)
+printf '%s' "$GEMINI_API_KEY" | gcloud secrets create gemini-api-key --data-file=-
+printf '%s' "$BLOOD_BROWSER_TOKEN" | gcloud secrets create blood-browser-token --data-file=-
+printf '%s' '{"claude-code":"REPLACE_TOK_1","cursor":"REPLACE_TOK_2"}' | \
+  gcloud secrets create veriscrape-mcp-tokens --data-file=-
+
+# 2. Deploy veriscrape-api with horizontal scaling + Secret Manager bindings
 cd backend
 gcloud run deploy veriscrape-api \
   --source . \
   --region asia-south1 \
   --min-instances 1 \
-  --max-instances 1 \
+  --max-instances 10 \
   --concurrency 80 \
   --memory 1Gi \
   --cpu 2 \
   --timeout 120 \
   --allow-unauthenticated \
+  --set-secrets \
+    GEMINI_API_KEY=gemini-api-key:latest,\
+    BLOOD_BROWSER_TOKEN=blood-browser-token:latest,\
+    VERISCRAPE_MCP_TOKENS=veriscrape-mcp-tokens:latest \
   --set-env-vars \
-    GEMINI_API_KEY=<YOUR_GEMINI_KEY>,\
     GEMINI_MODEL=gemini-3.5-flash-lite,\
     BLOOD_BROWSER_URL=<BLOOD_BROWSER_CLOUD_RUN_URL>,\
-    BLOOD_BROWSER_TOKEN=<SAME_BLOOD_TOKEN>,\
-    VERISCRAPE_MCP_TOKEN=<STRONG_MCP_BEARER_TOKEN>,\
     VERISCRAPE_IN_PROCESS=1,\
     VERISCRAPE_PUBLIC_TRACE_HISTORY=false
 ```
+
+Post-deploy Cloud Monitoring setup:
+- **Uptime check:** `GET https://<cloud-run-url>/health` every 60s.
+- **Alert policy:** Trigger on Cloud Run `5xx` rate > 5% over 5 minutes or Cloud Logging matches on `"fail_closed": true` spikes.
 
 > Use `VERISCRAPE_PUBLIC_TRACE_HISTORY=true` only for solo demos that need full envelope replay. In production, keep it `false` and optionally set `VERISCRAPE_API_KEY` and `VERISCRAPE_STREAM_TOKEN`.
 
