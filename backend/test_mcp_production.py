@@ -509,3 +509,63 @@ def test_orchestrator_trace_steps_reflect_stage0_quarantine_and_pii():
     by_stage = {step.stage: step.status for step in out.trace_steps}
     assert by_stage["INJECTION_SHIELD"] == "QUARANTINED"
     assert by_stage["SECRETS_PII_GUARD"] == "REDACTED"
+
+
+@pytest.mark.asyncio
+async def test_safe_browse_non_http_scheme_returns_fail_closed_envelope(monkeypatch):
+    """Non-HTTP URLs (e.g. file:///etc/passwd) return a fail-closed TrustEnvelope instead of raising ValidationError."""
+    import mcp_server
+
+    monkeypatch.setenv("VERISCRAPE_IN_PROCESS", "1")
+    res = await mcp_server.safe_browse_and_verify(
+        url="file:///etc/passwd",
+        goal="Test non-HTTP scheme protection",
+    )
+
+    assert res["clean_context"] == ""
+    assert res["trust_envelope"]["status"] == "BLOCK"
+    assert res["trust_envelope"]["fail_closed"] is True
+    assert res["trust_envelope"]["overall_trust_score"] == 0
+    assert "invalid_or_blocked_url" in res["security"]["risk_tags"]
+    assert "invalid_or_blocked_url" in res["trust_envelope"]["security"]["risk_tags"]
+
+
+def test_mcp_preserves_backend_pii_redacted_count_when_local_edge_skips_pii():
+    """Backend PII/secret redaction counts must not be overwritten by local_security=0."""
+    import mcp_server
+
+    local_security = {
+        "injection_detected": False,
+        "quarantined_spans": 0,
+        "pii_redacted_count": 0,
+        "raw_chars": 120,
+        "scrubbed_chars": 120,
+        "scrubbed_by": "veriscrape-local-edge",
+        "risk_tags": [],
+    }
+    backend_envelope = {
+        "url": "agent_scraped_source",
+        "overall_trust_score": 35,
+        "summary": "Redacted secrets",
+        "status": "BLOCK",
+        "fail_closed": True,
+        "clean_agent_context": "",
+        "claims": [],
+        "security": {
+            "injection_detected": False,
+            "quarantined_spans": 0,
+            "pii_redacted_count": 2,
+            "raw_chars": 120,
+            "scrubbed_chars": 100,
+            "scrubbed_by": "veriscrape-backend",
+            "risk_tags": ["secret_redacted"],
+        },
+    }
+
+    res = mcp_server._formatted_mcp_result(
+        goal="Verify content",
+        security=local_security,
+        envelope=backend_envelope,
+    )
+    assert res["security"]["pii_redacted_count"] == 2
+    assert res["trust_envelope"]["security"]["pii_redacted_count"] == 2

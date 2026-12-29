@@ -282,10 +282,10 @@ async def _invoke_verify_in_process(payload_dict: dict[str, Any]) -> dict[str, A
     """
     from fastapi import HTTPException
     import main as main_module
+    from pydantic import ValidationError
     from starlette.requests import Request as StarletteRequest
     from starlette.responses import Response as StarletteResponse
 
-    payload = main_module.VerifyRequest(**payload_dict)
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -302,22 +302,30 @@ async def _invoke_verify_in_process(payload_dict: dict[str, Any]) -> dict[str, A
     }
     response = StarletteResponse()
     try:
+        payload = main_module.VerifyRequest(**payload_dict)
         envelope = await main_module.verify_endpoint(
             StarletteRequest(scope), payload, response
         )
-    except HTTPException as exc:
-        detail = str(exc.detail or f"Request blocked ({exc.status_code})")
+    except (HTTPException, ValidationError, ValueError) as exc:
+        if isinstance(exc, HTTPException):
+            detail = str(exc.detail or f"Request blocked ({exc.status_code})")
+            risk_tag = (
+                "ssrf_blocked"
+                if any(
+                    kw in detail.lower()
+                    for kw in ("ssrf", "private", "link-local", "loopback", "non-public")
+                )
+                else "fetch_blocked"
+            )
+        else:
+            detail = str(exc) or "Invalid or blocked URL"
+            risk_tag = "invalid_or_blocked_url"
         source_url = str(payload_dict.get("url") or "raw_text_input")
-        lower_detail = detail.lower()
-        is_ssrf = any(
-            kw in lower_detail
-            for kw in ("ssrf", "private", "link-local", "loopback", "non-public")
-        )
         return _fail_closed_mcp_envelope(
             url=source_url,
             goal=str(payload_dict.get("goal") or ""),
             reason=detail,
-            risk_tag="ssrf_blocked" if is_ssrf else "fetch_blocked",
+            risk_tag=risk_tag,
         )
     data = envelope.model_dump()
     data["telemetry"] = {
@@ -486,6 +494,10 @@ def _sanitize_envelope_for_mcp(
     env_injections = env_security.get("quarantined_injections")
     structured = sanitized.get("quarantined_injections")
     structured_count = len(structured) if isinstance(structured, list) else 0
+    merged_pii_count = max(
+        _safe_int(local.get("pii_redacted_count")),
+        _safe_int(env_security.get("pii_redacted_count")),
+    )
     merged_security = _sanitize_security_for_mcp(
         {
             **env_security,
@@ -494,7 +506,7 @@ def _sanitize_envelope_for_mcp(
                 or local.get("injection_detected")
                 or structured_count
             ),
-            "pii_redacted_count": local.get("pii_redacted_count", 0),
+            "pii_redacted_count": merged_pii_count,
             "raw_chars": local.get("raw_chars", env_security.get("raw_chars", 0)),
             "scrubbed_chars": local.get(
                 "scrubbed_chars", env_security.get("scrubbed_chars", 0)
@@ -515,7 +527,7 @@ def _sanitize_envelope_for_mcp(
                 _safe_int(local.get("hidden_document_span_count")),
                 _safe_int(env_security.get("hidden_document_span_count")),
             ),
-            "pii_redacted_count": _safe_int(local.get("pii_redacted_count")),
+            "pii_redacted_count": merged_pii_count,
         },
     )
     sanitized["security"] = merged_security
@@ -623,6 +635,10 @@ def _formatted_mcp_result(
             "hidden_document_span_count": max(
                 _safe_int(sanitized_security.get("hidden_document_span_count")),
                 _safe_int(env_security.get("hidden_document_span_count")),
+            ),
+            "pii_redacted_count": max(
+                _safe_int(sanitized_security.get("pii_redacted_count")),
+                _safe_int(env_security.get("pii_redacted_count")),
             ),
             "risk_tags": merged_tags,
             "threat_categories": list(merged_tags),
