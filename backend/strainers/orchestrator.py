@@ -372,8 +372,15 @@ def finalize_trust_envelope(
             TraceStep(stage="INJECTION_SHIELD", status=r.status, ms=r.ms)
         )
     else:
+        sec_meta = envelope.security
+        inj_status = (
+            "QUARANTINED"
+            if sec_meta
+            and (sec_meta.injection_detected or sec_meta.quarantined_spans > 0)
+            else "CLEAN"
+        )
         trace_steps.append(
-            TraceStep(stage="INJECTION_SHIELD", status="CLEAN", ms=0)
+            TraceStep(stage="INJECTION_SHIELD", status=inj_status, ms=0)
         )
     if "secrets_and_pii_guard" in by_name:
         r = by_name["secrets_and_pii_guard"]
@@ -381,8 +388,14 @@ def finalize_trust_envelope(
             TraceStep(stage="SECRETS_PII_GUARD", status=r.status, ms=r.ms)
         )
     else:
+        sec_meta = envelope.security
+        pii_status = (
+            "REDACTED"
+            if sec_meta and sec_meta.pii_redacted_count > 0
+            else "CLEAN"
+        )
         trace_steps.append(
-            TraceStep(stage="SECRETS_PII_GUARD", status="CLEAN", ms=0)
+            TraceStep(stage="SECRETS_PII_GUARD", status=pii_status, ms=0)
         )
 
     if stage2_results:

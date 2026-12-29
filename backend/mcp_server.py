@@ -227,12 +227,60 @@ async def _call_veriscrape_api_url(
         return data
 
 
+def _fail_closed_mcp_envelope(
+    *,
+    url: str,
+    goal: str,
+    reason: str,
+    risk_tag: str = "fetch_blocked",
+) -> dict[str, Any]:
+    """Return a clean fail-closed TrustEnvelope dict when URL fetch/SSRF is blocked."""
+    return {
+        "url": url,
+        "overall_trust_score": 0,
+        "summary": f"Fail-closed: {reason}",
+        "security": {
+            "injection_detected": True,
+            "quarantined_spans": 1,
+            "quarantined_count": 1,
+            "pii_redacted_count": 0,
+            "raw_chars": 0,
+            "scrubbed_chars": 0,
+            "scrubbed_by": "veriscrape-mcp-firewall",
+            "risk_tags": [risk_tag],
+            "threat_categories": [risk_tag],
+            "hidden_document_span_count": 0,
+        },
+        "claims": [],
+        "clean_agent_context": "",
+        "status": "BLOCK",
+        "fail_closed": True,
+        "latency_ms": 0,
+        "goal": goal,
+        "source": url,
+        "sanitized_content": "",
+        "verified_claims": [],
+        "disputed_claims": [],
+        "quarantined_injections": [],
+        "dropped_items": [],
+        "trace_steps": [
+            {"stage": "FETCH", "status": "BLOCKED", "ms": 0},
+            {"stage": "TRUST_ENVELOPE", "status": "FAIL_CLOSED", "ms": 0},
+        ],
+        "gatekeeper_notice": reason,
+        "grounding_degraded": False,
+        "degraded_reason": None,
+        "score_status": "SCORED",
+    }
+
+
 async def _invoke_verify_in_process(payload_dict: dict[str, Any]) -> dict[str, Any]:
     """Invoke the backend verification endpoint directly when mounted in-process.
 
     Cloud Run mounts the MCP server inside main.py (VERISCRAPE_IN_PROCESS=1),
     so no loopback HTTP request is made to localhost.
     """
+    from fastapi import HTTPException
     import main as main_module
     from starlette.requests import Request as StarletteRequest
     from starlette.responses import Response as StarletteResponse
@@ -253,9 +301,24 @@ async def _invoke_verify_in_process(payload_dict: dict[str, Any]) -> dict[str, A
         "app": main_module.app,
     }
     response = StarletteResponse()
-    envelope = await main_module.verify_endpoint(
-        StarletteRequest(scope), payload, response
-    )
+    try:
+        envelope = await main_module.verify_endpoint(
+            StarletteRequest(scope), payload, response
+        )
+    except HTTPException as exc:
+        detail = str(exc.detail or f"Request blocked ({exc.status_code})")
+        source_url = str(payload_dict.get("url") or "raw_text_input")
+        lower_detail = detail.lower()
+        is_ssrf = any(
+            kw in lower_detail
+            for kw in ("ssrf", "private", "link-local", "loopback", "non-public")
+        )
+        return _fail_closed_mcp_envelope(
+            url=source_url,
+            goal=str(payload_dict.get("goal") or ""),
+            reason=detail,
+            risk_tag="ssrf_blocked" if is_ssrf else "fetch_blocked",
+        )
     data = envelope.model_dump()
     data["telemetry"] = {
         "cache_status": response.headers.get("X-Cache-Status", "UNKNOWN"),

@@ -459,3 +459,53 @@ async def test_hardening_e_benign_example_domain_fast_path_skips_claim_verifier(
     assert res["trust_envelope"]["score_status"] == "UNSCORED"
     assert res["security"]["injection_detected"] is False
     assert "documentation examples" in res["clean_context"]
+
+
+@pytest.mark.asyncio
+async def test_safe_browse_ssrf_returns_fail_closed_envelope_instead_of_crashing(monkeypatch):
+    """SSRF-blocked URLs in safe_browse_and_verify return a fail-closed TrustEnvelope, not an unhandled HTTPException."""
+    import mcp_server
+
+    monkeypatch.setenv("VERISCRAPE_IN_PROCESS", "1")
+    res = await mcp_server.safe_browse_and_verify(
+        url="http://169.254.169.254/latest/meta-data/",
+        goal="Test SSRF pre-flight protection",
+    )
+
+    assert res["clean_context"] == ""
+    assert res["trust_envelope"]["status"] == "BLOCK"
+    assert res["trust_envelope"]["fail_closed"] is True
+    assert res["trust_envelope"]["overall_trust_score"] == 0
+    assert "ssrf_blocked" in res["security"]["risk_tags"]
+
+
+def test_orchestrator_trace_steps_reflect_stage0_quarantine_and_pii():
+    """trace_steps must report QUARANTINED / REDACTED (never CLEAN) when Stage 0 flagged threats."""
+    from schemas import SecurityMetadata, TrustEnvelope
+    from strainers.orchestrator import finalize_trust_envelope
+
+    env = TrustEnvelope(
+        url="raw_text_input",
+        overall_trust_score=0,
+        summary="Blocked",
+        security=SecurityMetadata(
+            injection_detected=True,
+            quarantined_spans=1,
+            pii_redacted_count=3,
+        ),
+        claims=[],
+        clean_agent_context="",
+        status="BLOCK",
+        fail_closed=True,
+    )
+    out = finalize_trust_envelope(
+        env,
+        source_label="raw_text_input",
+        goal="Audit email",
+        latency_ms=4,
+        stage1_results=[],
+        stage2_results=[],
+    )
+    by_stage = {step.stage: step.status for step in out.trace_steps}
+    assert by_stage["INJECTION_SHIELD"] == "QUARANTINED"
+    assert by_stage["SECRETS_PII_GUARD"] == "REDACTED"
