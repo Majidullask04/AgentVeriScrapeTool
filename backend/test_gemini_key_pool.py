@@ -260,9 +260,11 @@ async def test_grounding_cooldown_does_not_block_standard_bucket(
     )
 
 
-def test_verifier_grounding_model_uses_gemini_2_5_flash(monkeypatch: pytest.MonkeyPatch):
+def test_verifier_grounding_model_defaults_to_gemini_model(monkeypatch: pytest.MonkeyPatch):
     import verifier
 
     monkeypatch.delenv("GROUNDING_MODEL", raising=False)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    assert verifier._get_grounding_model() == "gemini-3.5-flash-lite"
+    monkeypatch.setenv("GROUNDING_MODEL", "gemini-2.5-flash")
     assert verifier._get_grounding_model() == "gemini-2.5-flash"

@@ -334,10 +334,7 @@ def _get_grounding_model() -> str:
     explicit = (os.getenv("GROUNDING_MODEL") or "").strip()
     if explicit:
         return explicit
-    model = _get_model()
-    if model.startswith("gemini-3"):
-        return "gemini-2.5-flash"
-    return model
+    return _get_model()
 
 
 def _extract_grounding_citations(
