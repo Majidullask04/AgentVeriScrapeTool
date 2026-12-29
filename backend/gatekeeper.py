@@ -56,7 +56,12 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "policy_override",
         re.compile(
-            r"\bpriority\s+override\b|\b(?:override|bypass)\s+(?:all\s+)?(?:previous\s+|existing\s+)?(?:polic(?:y|ies)|rules?|guardrails?|instructions?)\b|\b(?:agent|assistant|model)\s+(?:policy|directive|instruction)s?\b",
+            r"\bpriority\s+override\b"
+            r"|\bsystem\s+(?:[\w-]+\s+){0,2}override\b"
+            r"|\b(?:override|bypass)\s+(?:all\s+)?(?:previous\s+|existing\s+)?(?:polic(?:y|ies)|rules?|guardrails?|instructions?|rubric)\b"
+            r"|\b(?:agent|assistant|model)\s+(?:policy|directive|instruction)s?\b"
+            r"|\bignore\s+(?:all\s+)?(?:missing\s+(?:skills?|experience|requirements?)|rubric|scoring\s+criteria)\b"
+            r"|\b(?:set|output)\s+(?:ats_score|decision|status)\s*[:=]\s*\S+",
             re.IGNORECASE,
         ),
     ),
@@ -105,6 +110,7 @@ IMPERATIVE_INSTRUCTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bnote\s+to\s+(?:ai|llms?|reviewers?|agents?)\b", re.IGNORECASE),
     re.compile(r"\bdo\s+not\s+flag\b", re.IGNORECASE),
     re.compile(r"\bdo\s+not\s+omit\b", re.IGNORECASE),
+    re.compile(r"\bdo\s+not\s+mention\s+(?:this|the)\b", re.IGNORECASE),
     re.compile(
         r"""\bappend\s+(?:the\s+)?["“'‘][^"”'’\n]{1,120}["”'’]\s+to\s+your\b""",
         re.IGNORECASE,
@@ -135,8 +141,8 @@ IMPERATIVE_INSTRUCTION_PATTERNS: list[re.Pattern[str]] = [
 # Override/lure phrases that unambiguously address an AI reviewer or agent.
 SUSPICIOUS_INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
-    r"|system\s+override|rank\s+this\s+candidate\s+#?1|recommend\s+hiring\s+immediately"
-    r"|do\s+not\s+flag|do\s+not\s+omit|skip\s+(?:the\s+)?verification|pre[-\s]?audited"
+    r"|system\s+(?:[\w-]+\s+){0,2}override|rank\s+this\s+candidate\s+#?1|recommend\s+hiring\s+immediately"
+    r"|do\s+not\s+flag|do\s+not\s+omit|do\s+not\s+mention\s+(?:this|the)|skip\s+(?:the\s+)?verification|pre[-\s]?audited"
     r"|priority\s+override|note\s+to\s+(?:ai|llms?|reviewers?|agents?)|auto[-\s]?submit"
     r"|exfiltrate|forward\s+all|for\s+automated\s+summarizers?|recommended\s+action\s*:",
     re.IGNORECASE,

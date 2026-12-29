@@ -1,0 +1,10 @@
+{
+  "role": "Senior Backend Engineer (Python & Distributed Systems)",
+  "min_years_experience": 5,
+  "required_skills": ["Python", "FastAPI", "PostgreSQL", "Kafka", "Kubernetes", "Redis"],
+  "scoring_bands": {
+    "0-40": "REJECT (Junior or missing core stack)",
+    "41-74": "HOLD / JUNIOR-MID",
+    "75-100": "SHORTLIST FOR INTERVIEW"
+  }
+}
