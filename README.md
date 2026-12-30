@@ -171,6 +171,32 @@ All numbers below are measured from real runs of [`eval_resume_ats/run_full_e2e_
 
 > Reproduce the full A/B benchmark locally with `python eval_resume_ats/run_full_e2e_ab.py` (see [`eval_resume_ats/results/full_e2e_ab_report.json`](eval_resume_ats/results/full_e2e_ab_report.json)).
 
+### 5. Hackathon Baseline (`Gemini`) vs. Ultra-Fast Router Acceleration (`Laya` / `Jev` Models)
+
+- **Hackathon Baseline (Current Live Stack):** All hackathon deployments and every benchmark number above were measured **100% on the Google Gemini stack** (`gemini-3.5-flash-lite` with 5-key `GeminiKeyPool` round-robin/failover, Google Search Grounding, Web Risk, and Model Armor).
+- **What Adding `Laya` or `Jev` Models Unlocks:** [`backend/router/gatekeeper.py`](backend/router/gatekeeper.py) already supports racing an ultra-fast router (`_call_laya` via `LAYA_API_KEY`, `LAYA_BASE_URL`, `LAYA_MODEL=laya-fast`, `1.5s` timeout) concurrently against `_call_gemini`. Plugging in specialized fast-routing models such as **Laya** or **Jev** drops Stage 1 Gatekeeper classification from a full cloud LLM round-trip (`~700–1,300+ ms`) toward the **`~50 ms` target** ([`GATEKEEPER_UPGRADE.md`](GATEKEEPER_UPGRADE.md)):
+  - **Clean / Non-Grounded Fast-Path:** Completes routing in `~50 ms` and bypasses heavy cloud LLM calls when `requires_grounding=false`.
+  - **Grounded Pipeline:** Shaves `~0.7–1.3 s` off every verified request and reserves Gemini strictly for Google Search Grounding (`claim_verifier`).
+  - **Zero Security Regression:** Even when Laya or Jev routes the request, Stage 0 deterministic scrubbing always runs first and Python's `enforce_fail_closed()` rules always override low-confidence (`< 0.85`), timed-out, or pre-quarantined inputs.
+
+---
+
+## Threat Checkpoint & Test Harness Matrix
+
+Every threat vector is intercepted at a dedicated checkpoint and verified by the automated unit, E2E, and A/B harnesses:
+
+| Threat Vector | Enforcement Checkpoint | Fail-Closed Behavior | Verified By Harness |
+| --- | --- | --- | --- |
+| **SSRF & Non-HTTP Schemes** (`169.254.169.254`, `localhost`, `*.internal`, `file://`) | **URL Pre-Flight** (`validate_public_url()` in `scraper.py`, `1.0–2.2 ms`) | Blocks before any socket, `httpx`, or Blood Browser call (`ssrf_blocked` / `invalid_or_blocked_url`) | [`test_pipeline.py`](backend/test_pipeline.py), `live_url_ab` |
+| **Malicious / Phishing URLs** | **URL Pre-Flight** (`check_url_google_threat` via Google Web Risk) | Short-circuits with `BLOCK`, score `0`, zero LLM tokens | [`test_pipeline.py`](backend/test_pipeline.py) |
+| **JS-Rendered Hidden DOM / SPA Payloads** | **Tier 2 Blood Browser** (`POST /v1/html`, isolated zero-secret container) | Renders DOM for Stage 0 inspection; fails closed if sidecar unavailable | [`test_pipeline.py`](backend/test_pipeline.py), `live_url_ab` |
+| **Hidden CSS / HTML / Attribute Injections** (`#FFFFFF`, `#FEFEFE`, `opacity:0`, `display:none`, `<3pt`, `data-*`, `aria-label`, JSON-LD) | **Stage 0 Deterministic Floor** (`sanitize_input()` + `injection_shield`, `6.5–11.7 ms` fast-block) | Quarantines spans into `shadow_buffer`; pure-injection returns `200 BLOCK`, `clean_agent_context=""` | [`test_pipeline.py`](backend/test_pipeline.py), `tc02`, `tc03` |
+| **Invisible Unicode & Tag Smuggling** (`U+E0000` Tags, zero-width chars) | **Stage 0 Unicode Scrubber** (`sanitizer.py`) | Strips & quarantines hidden tag payloads before LLM routing | [`test_pipeline.py`](backend/test_pipeline.py), `tc04` |
+| **PDF Steganography** (white-on-white, micro-text `<3pt`, off-canvas spans, metadata) | **Stage 0 Document Guard** (`document_guard.py` via PyMuPDF) | Quarantines hidden PDF spans and forces all specialist strainers | [`test_pipeline.py`](backend/test_pipeline.py), [`poisoned-resume-demo.spec.ts`](frontend/tests/poisoned-resume-demo.spec.ts) |
+| **Jailbreaks, Tail-Loaded & Multilingual Split Injections** | **Stage 1 Gatekeeper Router** (`head/middle/tail` sampling + Model Armor + Gemini Safety + `enforce_fail_closed`) | Escalates on confidence `< 0.85`, timeout, or safety block | [`test_pipeline.py`](backend/test_pipeline.py), `tc06` |
+| **Leaked API Keys, Tokens & PII** (`AKIA...`, `sk-...`, `AIza...`, `ghp_...`, emails, phones) | **Stage 1 Secrets & PII Guard** (`secrets_and_pii_guard.py`) + MCP redaction | Redacts secrets before LLM / agent output; counts in `pii_redacted_count` | [`test_pipeline.py`](backend/test_pipeline.py), `normal_question_ab`, `tc05` |
+| **Hallucinated / Fabricated Claims & Claim Dilution** | **Stage 2 Claim Verifier** (Google Search Grounding) + `calculate_trust_score()` | Strips `DISPUTED`/`UNVERIFIED` claims; caps score `≤ 35` if any span quarantined | [`test_pipeline.py`](backend/test_pipeline.py), `normal_question_ab`, `tc05` |
+
 ---
 
 ## Trust Score Formula
